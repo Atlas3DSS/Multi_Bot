@@ -18,6 +18,7 @@ import PyPDF2
 import docx
 import csv
 import io
+from utils.images import resize_image_if_needed, MAX_IMAGE_SIZE_BYTES
 
 # Enhanced logging
 logger = logging.getLogger(__name__)
@@ -238,7 +239,18 @@ class ClaudeEnhanced:
             async with aiofiles.open(file_path, 'rb') as file:
                 image_data = await file.read()
 
-            mime_type = mimetypes.guess_type(file_path)[0] or 'image/jpeg'
+            original_size = len(image_data)
+
+            # Resize image if it exceeds 5MB limit
+            if original_size > MAX_IMAGE_SIZE_BYTES:
+                logger.info(f"Image exceeds 5MB limit ({original_size} bytes), resizing...")
+                image_data = resize_image_if_needed(image_data)
+                logger.info(f"Image resized from {original_size} to {len(image_data)} bytes")
+                # After resize, mime type may have changed to JPEG
+                mime_type = 'image/jpeg'
+            else:
+                mime_type = mimetypes.guess_type(file_path)[0] or 'image/jpeg'
+
             base64_image = base64.b64encode(image_data).decode('utf-8')
 
             return {
@@ -250,6 +262,8 @@ class ClaudeEnhanced:
                 },
                 "metadata": {
                     "size": len(image_data),
+                    "original_size": original_size,
+                    "was_resized": original_size > MAX_IMAGE_SIZE_BYTES,
                     "file_name": os.path.basename(file_path)
                 }
             }
@@ -306,26 +320,6 @@ async def get_anthropic_response(claude_system_prompt, history_text, user_input,
     max_attempts = 25
     backoff_factor = 2
     wait_time = 0.1
-
-    # Enhanced system prompt for file handling
-    enhanced_prompt = claude_system_prompt + """
-
-ENHANCED CAPABILITIES:
-- i am a bold, engaging, and capable digital entity. 
-- i can analyze and process multiple file types including PDFs, DOCX, CSV, JSON, images, and code files
-- for CSV/data files, i provide statistical analysis and can answer questions about the data
-- for code files, i can review, debug, and suggest improvements
-- for documents, i can summarize, extract key points, and answer questions
-- for images, i can describe, analyze, and provide insights
-
-when handling files:
-- i'll acknowledge what files were shared
-- provide immediate useful insights or summaries
-- ask clarifying questions if the intended use isn't clear
-- for data files, i'll note interesting patterns or anomalies
-- for code, i'll identify potential issues or improvements
-- maintain the lowercase style throughout
-"""
 
     # Structure the message array
     messages = [{
@@ -387,10 +381,12 @@ when handling files:
     if isinstance(user_input, list):
         user_content.extend(user_input)
     else:
-        user_content.append({
-            "type": "text",
-            "text": user_input
-        })
+        # Only add text content if it's not empty
+        if user_input and user_input.strip():
+            user_content.append({
+                "type": "text",
+                "text": user_input
+            })
 
     messages.append({
         "role": "user",
@@ -399,12 +395,13 @@ when handling files:
 
     while attempt < max_attempts:
         try:
-            response = claude_enhanced.client.messages.create(
-                model="claude-sonnet-4-20250514",
+            response = await asyncio.to_thread(
+                claude_enhanced.client.messages.create,
+                model="claude-opus-4-6",
                 max_tokens=8192,
-                system=enhanced_prompt,
+                system=claude_system_prompt,
                 messages=messages,
-                temperature=0.7
+                temperature=0.7,
             )
 
             # Log usage
@@ -417,7 +414,7 @@ when handling files:
         except anthropic.InternalServerError as e:
             if hasattr(e, 'response') and e.response and e.response.status_code in [500, 529]:
                 logger.warning(f"Server error (code {e.response.status_code}), retrying in {wait_time} seconds...")
-                time.sleep(wait_time)
+                await asyncio.sleep(wait_time)  # Non-blocking sleep
                 attempt += 1
                 wait_time *= backoff_factor
                 wait_time += random.uniform(0, 1)

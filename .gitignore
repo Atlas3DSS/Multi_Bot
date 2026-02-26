@@ -1,10 +1,43 @@
 # --- Python virtual-envs ---------------------------------
-venv/          # common folder name
-.venv/         # if you prefer a dot-prefixed env
-env/           # sometimes people call it just “env”
+venv/
+.venv/
+env/
 
 # --- Environment-variable files --------------------------
-.env           # dotenv file holding secrets
-.env.*         # e.g., .env.development, .env.local
+.env
+.env.*
 
+# --- Access control (contains Discord IDs) ---------------
 allowed.py
+
+# --- Python bytecode -------------------------------------
+__pycache__/
+*.pyc
+
+# --- Runtime data ----------------------------------------
+downloads/
+campaign_data/
+mmf_usernames.csv
+bot.log
+bob_log.txt
+run.log
+codex_session_log.txt
+
+# --- Generated images ------------------------------------
+bob_image_*.png
+
+# --- Junk files from bad pip installs / terminal escapes --
+=1.0.0
+=10.0.0
+[B
+
+# --- Backups ---------------------------------------------
+backups/
+
+# --- Notes / scratch files -------------------------------
+*.md.save
+open_api.txt
+sora.txt
+bob_image_generation_fix.md
+gemini_3.md
+gemini_3_tools.md

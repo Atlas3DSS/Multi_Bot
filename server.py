@@ -1,9 +1,10 @@
-from flask import Flask, abort
+from flask import Flask, abort, send_from_directory
 import os
 from waitress import serve
 import logging
 import threading
 import multiprocessing
+from pathlib import Path
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -20,6 +21,9 @@ for var in required_env_vars:
         logger.warning(f"Missing environment variable: {var}")
 
 VALID_BOTS = ['tommy', 'bob', 'claude', 'george', 'sybil']
+BASE_DIR = Path(__file__).resolve().parent
+DOWNLOAD_STORAGE_DIR = (BASE_DIR / "downloads").resolve()
+DOWNLOAD_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 def create_app():
     app = Flask("bot_server")
@@ -37,6 +41,30 @@ def create_app():
     @app.route('/health')
     def health_check():
         return "OK", 200
+
+    @app.route('/downloads/<path:filename>')
+    def serve_download(filename):
+        logger.info("Download request for %s", filename)
+        try:
+            target_path = (DOWNLOAD_STORAGE_DIR / filename).resolve()
+        except (OSError, RuntimeError) as exc:
+            logger.warning("Failed to resolve download path for %s: %s", filename, exc)
+            abort(404)
+
+        if not target_path.exists() or not target_path.is_file():
+            logger.warning("Download file %s not found under %s", target_path, DOWNLOAD_STORAGE_DIR)
+            abort(404)
+        try:
+            if not target_path.is_relative_to(DOWNLOAD_STORAGE_DIR):
+                logger.warning("Blocked download outside root: %s", target_path)
+                abort(404)
+        except AttributeError:
+            # For Python versions without is_relative_to (fallback)
+            if DOWNLOAD_STORAGE_DIR not in target_path.parents:
+                logger.warning("Blocked download outside root: %s", target_path)
+                abort(404)
+
+        return send_from_directory(DOWNLOAD_STORAGE_DIR, filename, as_attachment=True)
 
     return app
 
