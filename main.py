@@ -68,6 +68,7 @@ from worker_tax_intake import TEMPORARILY_UNAVAILABLE, WorkerTaxIntakeBridge
 from bobbler_intake import BobblerIntake
 from vera_rubin_bridge import VeraRubinBridge
 from palworld_arc_link import PalworldArcLink
+from mmf_acceptance_session import MMFAcceptanceSession
 from mmf_user_groups import (
     ARC_DISCORD_ID as MMF_ARC_DISCORD_ID,
     MMFCoordinatorClient,
@@ -383,6 +384,9 @@ class MultiBot(discord.Client):
             self.palworld_arc_link = PalworldArcLink.from_environment(
                 logger,
                 game_server_controller=GAME_SERVER_CONTROLLER,
+            )
+            self.mmf_acceptance_session = MMFAcceptanceSession.from_environment(
+                logger
             )
             self.bobbler_intake = BobblerIntake.from_environment(logger)
             self.worker_tax_intake = WorkerTaxIntakeBridge.from_environment(logger)
@@ -3369,6 +3373,15 @@ class MultiBot(discord.Client):
         # DM. Deterministic commands also use this boundary while mode is off.
         if self.name == "Bob":
             if await self.palworld_arc_link.handle_message(
+                message,
+                bot_user_id=self.user.id,
+            ):
+                return
+        # Arc's temporary MMF acceptance session consumes all other Arc DMs
+        # before Bob's history, attachment, campaign, tax, or LLM routes. Exact
+        # MMF commands pass through to the deterministic handler below.
+        if self.name == "Bob":
+            if await self.mmf_acceptance_session.handle_message(
                 message,
                 bot_user_id=self.user.id,
             ):

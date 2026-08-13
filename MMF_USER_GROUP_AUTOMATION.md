@@ -58,6 +58,32 @@ Run these in Bob's DM, or mention Bob in an allowed staff context. While Arc's
 private `!palworld` mode is on, that boundary intentionally captures the DM and
 MMF commands wait until Palworld mode is off.
 
+## Arc acceptance session
+
+The temporary acceptance route lets Arc test this candidate with Codex through
+Bob's DM. It runs before Bob's normal prompts, history, attachments, campaign,
+tax, and general-chat routes. The Palworld private route remains first, so Arc
+must turn `!palworld` mode off before MMF acceptance starts.
+
+```text
+!mmf test on
+!mmf test status
+!mmf test off
+```
+
+While the route is on, exact MMF commands pass through to the deterministic
+MMF handler. All other Arc DM text stays outside Bob's normal flow. Bob stores
+only session timestamps and Discord message IDs in
+`/var/lib/multibot/mmf-acceptance/session.json`. Bob does not store the test
+text, attachments, prompt history, or model responses in application state.
+
+Attachments are rejected without inspection. Arc can send safe error text and
+test notes for the live Codex session to answer in the same DM.
+
+An exact `GO` or `!mmf go` from Arc's immutable Discord ID records approval for
+PR #1. Similar phrases do not approve the merge. Codex must verify the exact DM
+message and complete final validation before merging the PR.
+
 ### New child subgroup from Box
 
 ```text

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import logging
 import sys
 import tempfile
 import types
@@ -27,6 +28,7 @@ allowed.allowed_users = {}
 sys.modules.setdefault("allowed", allowed)
 
 from main import MMF_PARENT_GROUP_ID, MultiBot
+from mmf_acceptance_session import MMFAcceptanceSession
 from mmf_user_groups import (
     ARC_DISCORD_ID,
     CoordinatorResult,
@@ -136,6 +138,32 @@ class MMFDiscordCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(handled)
         self.assertIsNone(self.store.claim_next(now_epoch=100))
         self.assertIn("restricted to Arc", message.channel.sent[-1][0])
+
+    async def test_acceptance_note_stops_before_normal_bob_flow(self):
+        acceptance = MMFAcceptanceSession(
+            state_path=Path(self.temp.name) / "acceptance" / "session.json",
+            logger=logging.getLogger("mmf-discord-flow-test"),
+        )
+        acceptance.open_session(started_message_id=9003)
+        bot = types.SimpleNamespace(
+            name="Bob",
+            user=types.SimpleNamespace(id=1128960694172258344),
+            allowed_users={},
+            palworld_arc_link=types.SimpleNamespace(
+                handle_message=AsyncMock(return_value=False)
+            ),
+            mmf_acceptance_session=acceptance,
+        )
+        message = FakeMessage(
+            content="The full MMF test reached the child group.",
+            author_id=ARC_DISCORD_ID,
+            message_id=9003,
+        )
+
+        await MultiBot.on_message(bot, message)
+
+        bot.palworld_arc_link.handle_message.assert_awaited_once()
+        self.assertIn("outside Bob's normal flow", message.channel.sent[-1][0])
 
 
 class MMFDiscordContactTests(unittest.IsolatedAsyncioTestCase):

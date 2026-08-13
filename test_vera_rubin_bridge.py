@@ -6,6 +6,7 @@ import logging
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -15,6 +16,7 @@ from vera_rubin_bridge import (
     APPROVAL_EMOJI,
     APPROVAL_PROMPT,
     APPROVER_USER_ID,
+    DENIAL_EMOJI,
     SCIENCE_CHANNEL_ID,
     VeraRubinBridge,
 )
@@ -64,6 +66,7 @@ class VeraRubinApprovalTests(unittest.TestCase):
         self.assertEqual(SCIENCE_CHANNEL_ID, 1017247228684931122)
         self.assertEqual(APPROVER_USER_ID, 450847938156167168)
         self.assertEqual(APPROVAL_EMOJI, "🫡")
+        self.assertEqual(DENIAL_EMOJI, "❌")
         self.assertEqual(APPROVAL_PROMPT, "emjoi here monkey if you agree")
 
     def test_only_exact_approver_reaction_releases_prompt(self) -> None:
@@ -119,6 +122,37 @@ class VeraRubinApprovalTests(unittest.TestCase):
         self.assertEqual(claimed["approval_id"], first["approval_id"])
         self.assertIsNone(self.bridge._claim_next_for_presentation())
 
+    def test_only_exact_approver_can_deny_and_advance_queue(self) -> None:
+        approval = self._awaiting_approval()
+        self.bridge._present_next = AsyncMock(return_value=True)
+        bot = SimpleNamespace()
+
+        wrong_user = SimpleNamespace(
+            message_id="prompt-1",
+            user_id=APPROVER_USER_ID + 1,
+            emoji=DENIAL_EMOJI,
+            channel_id=99,
+        )
+        self.assertTrue(asyncio.run(self.bridge.handle_reaction(bot, wrong_user)))
+        self.assertEqual(
+            self.bridge._approval_for_prompt("prompt-1")["status"],
+            "awaiting_approval",
+        )
+        self.bridge._present_next.assert_not_awaited()
+
+        exact = SimpleNamespace(
+            message_id="prompt-1",
+            user_id=APPROVER_USER_ID,
+            emoji=DENIAL_EMOJI,
+            channel_id=99,
+        )
+        self.assertTrue(asyncio.run(self.bridge.handle_reaction(bot, exact)))
+        denied = self.bridge._approval_for_prompt("prompt-1")
+        self.assertEqual(denied["approval_id"], approval["approval_id"])
+        self.assertEqual(denied["status"], "denied")
+        self.assertIsNotNone(denied["denied_at"])
+        self.bridge._present_next.assert_awaited_once_with(bot)
+
     def test_presenting_state_recovers_to_queue_after_restart(self) -> None:
         queued = self.bridge._queue_public_post(
             dedupe_key="post:recover", kind="science_chat", public_content="recover"
@@ -132,7 +166,7 @@ class VeraRubinApprovalTests(unittest.TestCase):
             restarted._approval_for_dedupe("post:recover")["status"], "queued"
         )
 
-    def test_preview_does_not_preseed_approval_reaction(self) -> None:
+    def test_preview_seeds_only_the_denial_control(self) -> None:
         self.bridge._queue_public_post(
             dedupe_key="post:no-preseed",
             kind="science_chat",
@@ -150,10 +184,39 @@ class VeraRubinApprovalTests(unittest.TestCase):
         bot = SimpleNamespace(get_user=lambda user_id: user)
 
         self.assertTrue(asyncio.run(self.bridge._present_next(bot)))
-        prompt.add_reaction.assert_not_awaited()
+        prompt.add_reaction.assert_awaited_once_with(DENIAL_EMOJI)
+        self.assertNotEqual(DENIAL_EMOJI, APPROVAL_EMOJI)
         self.assertEqual(
             self.bridge._approval_for_prompt("3")["status"], "awaiting_approval"
         )
+
+    def test_restart_restores_denial_control_on_exact_active_prompt(self) -> None:
+        approval = self._awaiting_approval()
+        with sqlite3.connect(self.bridge.state_path) as connection:
+            connection.execute(
+                "UPDATE approvals SET prompt_message_id='1' WHERE approval_id=?",
+                (approval["approval_id"],),
+            )
+            connection.commit()
+        prompt = SimpleNamespace(
+            author=SimpleNamespace(id=1082162256235737138),
+            content=APPROVAL_PROMPT,
+            add_reaction=AsyncMock(),
+        )
+        dm = SimpleNamespace(fetch_message=AsyncMock(return_value=prompt))
+        user = SimpleNamespace(
+            id=APPROVER_USER_ID,
+            dm_channel=dm,
+            create_dm=AsyncMock(return_value=dm),
+        )
+        bot = SimpleNamespace(
+            get_user=lambda user_id: user,
+            fetch_user=AsyncMock(return_value=user),
+        )
+
+        self.assertTrue(asyncio.run(self.bridge._ensure_active_denial_control(bot)))
+        dm.fetch_message.assert_awaited_once_with(1)
+        prompt.add_reaction.assert_awaited_once_with(DENIAL_EMOJI)
 
     def test_mail_delivery_dedupe_is_separate_from_public_approvals(self) -> None:
         alert_id = "a" * 64

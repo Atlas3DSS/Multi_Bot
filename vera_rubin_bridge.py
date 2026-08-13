@@ -22,6 +22,7 @@ TOM_BOT_ID = 1082162256235737138
 SCIENCE_CHANNEL_ID = 1017247228684931122
 APPROVER_USER_ID = 450847938156167168
 APPROVAL_EMOJI = "🫡"
+DENIAL_EMOJI = "❌"
 APPROVAL_PROMPT = "emjoi here monkey if you agree"
 MAX_ARTIFACT_BYTES = 24 * 1024 * 1024
 FEEDBACK_EMOJIS = {
@@ -133,6 +134,7 @@ class VeraRubinBridge:
                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                        presented_at TEXT,
                        approved_at TEXT,
+                       denied_at TEXT,
                        delivered_at TEXT
                    )"""
             )
@@ -147,6 +149,8 @@ class VeraRubinBridge:
                 connection.execute(
                     "ALTER TABLE approvals ADD COLUMN monster_share_id TEXT"
                 )
+            if "denied_at" not in columns:
+                connection.execute("ALTER TABLE approvals ADD COLUMN denied_at TEXT")
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS mail_deliveries (
                        alert_id TEXT PRIMARY KEY,
@@ -282,6 +286,27 @@ class VeraRubinBridge:
         if approval is not None:
             if (
                 payload.user_id == self.approver_user_id
+                and str(payload.emoji) == DENIAL_EMOJI
+                and self._mark_denied(approval["approval_id"])
+            ):
+                self.logger.info(
+                    "Tom Rubin post %s denied by the pinned DM approver.",
+                    approval["approval_id"],
+                )
+                try:
+                    await self._present_next(bot)
+                except discord.Forbidden:
+                    self.logger.warning(
+                        "Tom cannot present the next Rubin approval by DM."
+                    )
+                except Exception as exc:
+                    self.logger.warning(
+                        "Tom could not present the next Rubin approval (%s).",
+                        type(exc).__name__,
+                    )
+                return True
+            if (
+                payload.user_id == self.approver_user_id
                 and str(payload.emoji) == APPROVAL_EMOJI
                 and self._mark_approved(approval["approval_id"])
             ):
@@ -337,6 +362,13 @@ class VeraRubinBridge:
 
     async def _outbox_loop(self, bot: discord.Client) -> None:
         await bot.wait_until_ready()
+        try:
+            await self._ensure_active_denial_control(bot)
+        except Exception as exc:
+            self.logger.warning(
+                "Tom could not restore the active Rubin denial control (%s).",
+                type(exc).__name__,
+            )
         forbidden_failures = 0
         while not bot.is_closed():
             delay = 45
@@ -364,6 +396,23 @@ class VeraRubinBridge:
                     "Tom Vera Rubin outbox poll failed (%s).", type(exc).__name__
                 )
             await asyncio.sleep(delay)
+
+    async def _ensure_active_denial_control(self, bot: discord.Client) -> bool:
+        approval = self._oldest_approval("awaiting_approval")
+        if approval is None or not approval["prompt_message_id"]:
+            return False
+        user = bot.get_user(self.approver_user_id)
+        if user is None:
+            user = await bot.fetch_user(self.approver_user_id)
+        if user.id != self.approver_user_id:
+            raise RuntimeError("Discord returned the wrong DM approver identity")
+        dm = user.dm_channel or await user.create_dm()
+        prompt = await dm.fetch_message(int(approval["prompt_message_id"]))
+        if prompt.author.id != TOM_BOT_ID or prompt.content != APPROVAL_PROMPT:
+            raise RuntimeError("active Rubin approval prompt identity changed")
+        await prompt.add_reaction(DENIAL_EMOJI)
+        self.logger.info("Tom restored the active Rubin denial control.")
+        return True
 
     async def _ingest_next_mail_alert(self, bot: discord.Client) -> None:
         status, payload = await self._request("GET", "/internal/tom/mail/next")
@@ -712,7 +761,9 @@ class VeraRubinBridge:
                 raise RuntimeError("Discord returned the wrong DM approver identity")
             dm = user.dm_channel or await user.create_dm()
             await dm.send(
-                "PRIVATE PREVIEW — Tom will not post this to #science-chat until you approve it.",
+                "PRIVATE PREVIEW — Tom will not post this to #science-chat until you "
+                "approve it. React with ❌ on the final prompt to deny this item and "
+                "show the next item.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             kwargs: dict[str, Any] = {
@@ -734,6 +785,13 @@ class VeraRubinBridge:
             self._mark_presented(
                 approval["approval_id"], str(preview.id), str(prompt.id)
             )
+            try:
+                await prompt.add_reaction(DENIAL_EMOJI)
+            except discord.HTTPException as exc:
+                self.logger.warning(
+                    "Tom could not add the Rubin denial control (%s).",
+                    type(exc).__name__,
+                )
             self.logger.info(
                 "Tom sent private approval preview %s to the pinned approver.",
                 approval["approval_id"],
@@ -892,6 +950,16 @@ class VeraRubinBridge:
         with sqlite3.connect(self.state_path) as connection:
             cursor = connection.execute(
                 """UPDATE approvals SET status='approved', approved_at=CURRENT_TIMESTAMP
+                   WHERE approval_id=? AND status='awaiting_approval'""",
+                (approval_id,),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def _mark_denied(self, approval_id: str) -> bool:
+        with sqlite3.connect(self.state_path) as connection:
+            cursor = connection.execute(
+                """UPDATE approvals SET status='denied', denied_at=CURRENT_TIMESTAMP
                    WHERE approval_id=? AND status='awaiting_approval'""",
                 (approval_id,),
             )
