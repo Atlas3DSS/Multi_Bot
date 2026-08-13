@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Multi_Bot is a Discord bot orchestration system that manages five AI-powered personas (Tommy, Bob, Claude, George, and Sybil) within a single unified Discord client. Each persona uses a different LLM backend and has distinct personality traits and capabilities.
+Multi_Bot is a Discord bot orchestration system that manages four AI-powered personas (Tommy, Bob, Claude, and George) within a single unified Discord client. Each persona uses a different LLM backend and has distinct personality traits and capabilities.
 
 ## Core Architecture
 
 ### Entry Points & Orchestration
 - **`main.py`** - Primary orchestration layer and single entry point
-  - Implements `MultiBot(discord.Client)` class that handles all five bot personalities
+  - Implements `MultiBot(discord.Client)` class that handles all four bot personalities
   - Routes messages to appropriate persona based on bot mention
   - Manages Discord event handlers (`on_message`, `on_reaction_add`, etc.)
   - Coordinates conversation history, file handling, and download management
@@ -48,7 +48,6 @@ Proper bot framework with inheritance pattern:
 - **`bots/claude.py`** - `ClaudeBot` with file processing
 - **`bots/tommy.py`** - `TommyBot` with XAI image generation
 - **`bots/george.py`** - `GeorgeBot` with Gemini and download commands
-- **`bots/sybil.py`** - `SybilBot` with thinking workflow
 
 ### Campaign Module (`campaign/`)
 Extracted campaign logic for Bob's announcement tracking:
@@ -92,12 +91,6 @@ Each bot has a dedicated utils module that implements its specific behavior:
   - Handles multimodal content (text + images)
   - Implements custom `GeorgeServerBusyError` for rate limiting
   - Supports resolution flags for image generation (`--res 1k/2k/4k`)
-
-- **`sybil_utils.py`** - Sybil persona (OpenRouter + OpenAI)
-  - Uses OpenRouter for text generation with "thinking time" workflow
-  - Native web search via OpenAI API
-  - Image generation via Ideogram API
-  - Implements step-limited thinking process (up to 10 steps)
 
 ### Shared Utilities (`utils/`)
 - **`utils/common.py`** - Common utility functions
@@ -170,12 +163,10 @@ CLAUDE_BOT_TOKEN=
 TOMMY_BOT_TOKEN=
 BOB_BOT_TOKEN=
 GEORGE_BOT_TOKEN=
-SYBIL_BOT_TOKEN=
 OPENAI_API_KEY=
 XAI_API_KEY=
 GEMINI_API_KEY=
 IDEAOGRAM_API_KEY=
-OPENROUTER_API_KEY=
 PORT=80  # Optional, defaults to 80
 ```
 
@@ -231,7 +222,7 @@ except Exception as e:
 ```
 
 ### Tool Calling Patterns
-- Tommy & Sybil: Use function calling with explicit `send_message` final step
+- Tommy: Uses function calling with explicit `send_message` final step
 - Bob: Uses OpenAI responses API with native tool integration
 - George: Direct API calls without intermediate tool layer
 - Claude: Uses Anthropic Messages API with multimodal blocks

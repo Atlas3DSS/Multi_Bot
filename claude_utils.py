@@ -18,7 +18,7 @@ import PyPDF2
 import docx
 import csv
 import io
-from utils.images import resize_image_if_needed, MAX_IMAGE_SIZE_BYTES
+from utils.images import get_image_mime_type, resize_image_if_needed, MAX_IMAGE_SIZE_BYTES
 
 # Enhanced logging
 logger = logging.getLogger(__name__)
@@ -240,16 +240,32 @@ class ClaudeEnhanced:
                 image_data = await file.read()
 
             original_size = len(image_data)
+            fallback_mime_type = mimetypes.guess_type(file_path)[0] or 'image/jpeg'
 
             # Resize image if it exceeds 5MB limit
             if original_size > MAX_IMAGE_SIZE_BYTES:
                 logger.info(f"Image exceeds 5MB limit ({original_size} bytes), resizing...")
                 image_data = resize_image_if_needed(image_data)
                 logger.info(f"Image resized from {original_size} to {len(image_data)} bytes")
-                # After resize, mime type may have changed to JPEG
-                mime_type = 'image/jpeg'
-            else:
-                mime_type = mimetypes.guess_type(file_path)[0] or 'image/jpeg'
+
+            if len(image_data) > MAX_IMAGE_SIZE_BYTES:
+                logger.warning(
+                    "Image remains over Claude size limit after resize: %s bytes",
+                    len(image_data),
+                )
+                return {
+                    "type": "error",
+                    "format": os.path.splitext(file_path)[1],
+                    "error": "Image is too large to send to Claude after resizing",
+                    "metadata": {
+                        "size": len(image_data),
+                        "original_size": original_size,
+                        "was_resized": original_size > MAX_IMAGE_SIZE_BYTES,
+                        "file_name": os.path.basename(file_path)
+                    }
+                }
+
+            mime_type = get_image_mime_type(image_data, fallback=fallback_mime_type)
 
             base64_image = base64.b64encode(image_data).decode('utf-8')
 
@@ -321,12 +337,13 @@ async def get_anthropic_response(claude_system_prompt, history_text, user_input,
     backoff_factor = 2
     wait_time = 0.1
 
-    # Structure the message array
+    # Structure the message array with cache_control on history for prefix caching
     messages = [{
         "role": "user",
         "content": [{
             "type": "text",
-            "text": f"here are the last 34 messages for context:\n{history_text}"
+            "text": f"here are the last 34 messages for context:\n{history_text}",
+            "cache_control": {"type": "ephemeral"}
         }]
     }, {
         "role": "assistant",
@@ -350,7 +367,8 @@ async def get_anthropic_response(claude_system_prompt, history_text, user_input,
     # Add attachment information first
     if attachment_contents:
         for att in attachment_contents:
-            if att["type"] == "image":
+            att_type = att.get("type")
+            if att_type == "image":
                 user_content.append({
                     "type": "image",
                     "source": {
@@ -361,10 +379,12 @@ async def get_anthropic_response(claude_system_prompt, history_text, user_input,
                 })
             else:
                 # For non-image files, add as text context
-                file_info = f"\n--- File: {att.get('metadata', {}).get('file_name', 'Unknown')} ({att['format']}) ---\n"
-                if att["type"] == "error":
+                metadata = att.get("metadata", {})
+                file_format = att.get("format", "unknown")
+                file_info = f"\n--- File: {metadata.get('file_name', 'Unknown')} ({file_format}) ---\n"
+                if att_type == "error":
                     file_info += f"Error processing file: {att['error']}\n"
-                elif att["type"] == "data" and att["format"] == "csv":
+                elif att_type == "data" and file_format == "csv":
                     file_info += f"CSV Analysis:\n"
                     file_info += f"Shape: {att['content']['analysis']['shape']}\n"
                     file_info += f"Columns: {', '.join(att['content']['analysis']['columns'])}\n"
@@ -395,18 +415,30 @@ async def get_anthropic_response(claude_system_prompt, history_text, user_input,
 
     while attempt < max_attempts:
         try:
-            response = await asyncio.to_thread(
-                claude_enhanced.client.messages.create,
-                model="claude-opus-4-6",
-                max_tokens=8192,
-                system=claude_system_prompt,
-                messages=messages,
-                temperature=0.7,
-            )
+            def create_message():
+                with claude_enhanced.client.messages.stream(
+                    model="claude-opus-5",
+                    # Required by the Messages API; 128k is Opus 5's output ceiling.
+                    max_tokens=128_000,
+                    system=[{
+                        "type": "text",
+                        "text": claude_system_prompt,
+                        "cache_control": {"type": "ephemeral"}
+                    }],
+                    messages=messages,
+                ) as stream:
+                    return stream.get_final_message()
 
-            # Log usage
+            response = await asyncio.to_thread(create_message)
+
+            # Log usage with cache info
             usage = response.usage
-            logger.info(f"Claude token usage - Input: {usage.input_tokens}, Output: {usage.output_tokens}")
+            cache_creation = getattr(usage, 'cache_creation_input_tokens', 0) or 0
+            cache_read = getattr(usage, 'cache_read_input_tokens', 0) or 0
+            logger.info(
+                f"Claude token usage - Input: {usage.input_tokens}, Output: {usage.output_tokens}, "
+                f"Cache write: {cache_creation}, Cache read: {cache_read}"
+            )
 
             # Return the complete response
             return response
