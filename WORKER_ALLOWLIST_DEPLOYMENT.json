@@ -1,0 +1,18 @@
+{
+  "kind": "worker_allowlist",
+  "created_at_utc": "2026-08-07T03:48:10Z",
+  "source_release": "/srv/multibot/releases/20260802T061502Z-review-dashboard-a1e50c4",
+  "target_release": "/srv/multibot/releases/20260807T034810Z-worker-allowlist-eff44002",
+  "routing_spreadsheet_id": "1i2LRRIJexfIhM2B5xa-gWph1iJwmUsBcar6JhweYfdU",
+  "routing_schema": "worker_discord_routing_v1",
+  "active_worker_count": 17,
+  "already_allowed_worker_count": 5,
+  "new_worker_count": 12,
+  "final_allowed_user_count": 24,
+  "discord_ids_resolved": 17,
+  "discord_ids_unresolved": 0,
+  "allowed_py_sha256": "eff440026fcc843278c9356133876ffb4cd673c6e14ca40fd8a1a17bacef71af",
+  "access_key": "immutable Discord user ID",
+  "labels": "canonical worker names for operator readability",
+  "messages_sent": false
+}

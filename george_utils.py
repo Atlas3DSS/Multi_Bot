@@ -13,10 +13,33 @@ from google.genai import errors as genai_errors
 logger = logging.getLogger(__name__)
 
 IMAGE_MODEL = os.environ.get("GEORGE_IMAGE_MODEL", "gemini-3.1-flash-image-preview")
+TEXT_MODEL = os.environ.get("GEORGE_TEXT_MODEL", "gemini-2.5-flash")
 MAX_HISTORY_CHARS = 6000
 DEFAULT_IMAGE_SIZE = os.environ.get("GEORGE_IMAGE_SIZE", "1K")
 IMAGE_SIZE_PATTERN = re.compile(r"--re?s(?:olution)?\s+(?P<size>(?:1|2|4)k)", re.IGNORECASE)
 IMAGE_SIZE_KEYWORDS = ("4k", "2k", "1k")
+IMAGE_REQUEST_PATTERNS = (
+    re.compile(r"\b(draw|render|illustrate|paint|sketch|design|create|generate)\b.*\b(image|picture|photo|poster|wallpaper|logo|icon|portrait|scene|art|thumbnail)\b", re.IGNORECASE),
+    re.compile(r"\b(image|picture|photo|poster|wallpaper|logo|icon|portrait|scene|art|thumbnail)\b.*\b(of|for|with)\b", re.IGNORECASE),
+)
+IMAGE_TRIGGER_PHRASES = (
+    "generate an image",
+    "create an image",
+    "make an image",
+    "make me an image",
+    "show me an image",
+    "render this",
+    "draw this",
+    "illustrate this",
+    "concept art",
+    "wallpaper",
+    "poster",
+    "logo",
+    "thumbnail",
+    "portrait",
+    "sprite",
+    "photorealistic",
+)
 
 _client: genai.Client | None = None
 
@@ -161,6 +184,37 @@ def _resolve_image_size(text: str | None) -> str:
     return DEFAULT_IMAGE_SIZE
 
 
+def _payload_contains_image(user_input: Any) -> bool:
+    """Return True when the normalized user payload already includes an image."""
+    if isinstance(user_input, Sequence) and not isinstance(user_input, (str, bytes, bytearray)):
+        for item in user_input:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") in {"image", "input_image"}:
+                return True
+    return False
+
+
+def _wants_image_response(user_input: Any, normalized_text: str | None) -> bool:
+    """Decide whether George should use the image-capable model or stay in chat mode."""
+    if _payload_contains_image(user_input):
+        return True
+
+    if not normalized_text:
+        return False
+
+    if IMAGE_SIZE_PATTERN.search(normalized_text):
+        return True
+
+    lowered = normalized_text.lower()
+    if any(keyword in lowered for keyword in IMAGE_SIZE_KEYWORDS):
+        return True
+    if any(phrase in lowered for phrase in IMAGE_TRIGGER_PHRASES):
+        return True
+
+    return any(pattern.search(normalized_text) for pattern in IMAGE_REQUEST_PATTERNS)
+
+
 def _build_config(system_prompt: str | None, image_size: str) -> types.GenerateContentConfig:
     """Configuration for the Gemini image model (text + image outputs)."""
     # Pass system prompt as plain text - Gemini handles it differently than Claude
@@ -172,6 +226,16 @@ def _build_config(system_prompt: str | None, image_size: str) -> types.GenerateC
         system_instruction=system_instruction,
         response_modalities=["IMAGE", "TEXT"],
         image_config=types.ImageConfig(image_size=image_size),
+        tools=tools,
+    )
+
+
+def _build_text_config(system_prompt: str | None) -> types.GenerateContentConfig:
+    """Configuration for George's normal text replies."""
+    system_instruction = system_prompt.strip() if system_prompt else None
+    tools = [types.Tool(googleSearch=types.GoogleSearch())]
+    return types.GenerateContentConfig(
+        system_instruction=system_instruction,
         tools=tools,
     )
 
@@ -301,7 +365,49 @@ async def _generate_response(contents: list[types.Content], system_prompt: str |
     return {"content": text, "image_url": None, "files": files or None}
 
 
-async def get_response(user_input, history_text, system_prompt, **_ignored):
+def _extract_text_response(response: Any) -> str:
+    """Pull text out of a Gemini text response object."""
+    direct_text = getattr(response, "text", None)
+    if direct_text:
+        return direct_text.strip()
+
+    parts: List[str] = []
+    for candidate in getattr(response, "candidates", None) or []:
+        content = getattr(candidate, "content", None)
+        for part in getattr(content, "parts", None) or []:
+            if getattr(part, "text", None):
+                parts.append(part.text)
+
+    return "".join(parts).strip()
+
+
+async def _generate_text_response(contents: list[types.Content], system_prompt: str | None) -> dict[str, Any]:
+    """Use Gemini's text model for normal George chat replies."""
+
+    def _call():
+        logger.info("George is calling Gemini text model (%s)", TEXT_MODEL)
+        client = _get_client()
+        response = client.models.generate_content(
+            model=TEXT_MODEL,
+            contents=contents,
+            config=_build_text_config(system_prompt),
+        )
+        return _extract_text_response(response)
+
+    loop = asyncio.get_running_loop()
+    text = await loop.run_in_executor(None, _call)
+    if not text:
+        text = "I had a thought, Gemini dropped it on the floor, and now we're both annoyed. Try me again."
+
+    logger.info(
+        "George text response: text_len=%d text_preview='%s'",
+        len(text),
+        (text[:120] + "...") if len(text) > 120 else text,
+    )
+    return {"content": text, "image_url": None, "files": None}
+
+
+async def get_response(user_input, history_text, system_prompt, default_image_size=None, **_ignored):
     """
     Generate George's reply using the simplified google-genai pattern.
 
@@ -310,7 +416,13 @@ async def get_response(user_input, history_text, system_prompt, **_ignored):
     """
     try:
         contents, normalized_text = _build_contents(history_text, user_input)
+        if not _wants_image_response(user_input, normalized_text):
+            return await _generate_text_response(contents, system_prompt)
+
         image_size = _resolve_image_size(normalized_text)
+        # If user didn't explicitly request a size and a default override was provided, use it
+        if image_size == DEFAULT_IMAGE_SIZE and default_image_size:
+            image_size = default_image_size
         return await _generate_response(contents, system_prompt, image_size)
     except genai_errors.ServerError as server_error:
         status_code = getattr(server_error, "status_code", "503")

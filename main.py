@@ -22,9 +22,11 @@ import tempfile
 import threading
 import uuid
 import zipfile
+from contextlib import suppress
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # Third-party imports
 import aiofiles
@@ -37,41 +39,230 @@ from tommy_utils import get_response as tommy_get_response
 from bob_utils import get_response as bob_get_response
 from claude_utils import get_anthropic_response, analyze_codebase, create_summary_report
 from george_utils import get_response as george_get_response, GeorgeServerBusyError
-from sybil_utils import get_response as sybil_get_response
 from prompts import (
     tommy_system_prompt,
     bob_system_prompt,
     claude_system_prompt,
     george_system_prompt,
-    sybil_system_prompt,
 )
+from atlas_project_bridge import build_velkhan_project_context
 from allowed import allowed_channels, allowed_users
+from campaign_control import (
+    append_download_link,
+    campaign_is_active,
+    human_size,
+    parse_campaign_command,
+    parse_message_reference,
+    parse_user_ids as parse_campaign_user_ids,
+)
+from campaign_downloads import CampaignDownloadPublisher
+from game_server_control import (
+    GameServerController,
+    StabilityWatchStatus,
+    discord_response,
+    parse_game_server_command,
+)
+from research_run_control import (
+    ResearchRunController,
+    discord_response as research_discord_response,
+)
+from worker_tax_intake import TEMPORARILY_UNAVAILABLE, WorkerTaxIntakeBridge
+from bobbler_intake import BobblerIntake
+from vera_rubin_bridge import VeraRubinBridge
+from palworld_arc_link import PalworldArcLink
+from arc_bob_router import (
+    ATLAS_PARENT_NAME,
+    ArcBobRouter,
+    ArcPlan,
+    ArcToolResult,
+)
+from mmf_user_groups import (
+    ARC_DISCORD_ID as MMF_ARC_DISCORD_ID,
+    MMFCoordinatorClient,
+    parse_group as parse_mmf_group,
+    parse_mmf_command,
+    parse_source_setup_argument as parse_mmf_source_setup_argument,
+    parse_setup_argument as parse_mmf_setup_argument,
+    normalize_group_name as normalize_mmf_group_name,
+    normalize_object_ref as normalize_mmf_object_ref,
+    normalize_source_ref as normalize_mmf_source_ref,
+    normalize_email as normalize_mmf_email,
+    normalize_username as normalize_mmf_username,
+)
+from one_shot_downloads import OneShotDownloadStore
 from utils.http import SharedHTTPClient, fetch_messages as utils_fetch_messages, download_file
 from utils.common import split_message, prevent_discord_embeds, format_history, build_user_map
+from utils.message_db import get_message_db
 
 # Configure logging
+log_handlers = [logging.StreamHandler()]
+file_log_path = os.environ.get("MULTIBOT_LOG_PATH")
+if file_log_path:
+    log_handlers.append(logging.FileHandler(file_log_path))
+
 todays_date = datetime.now().strftime("%Y-%m-%d")
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler('bot.log')
-    ]
+    handlers=log_handlers,
 )
 
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # Reduce httpx noise
 
 BASE_DIR = Path(__file__).resolve().parent
+GAME_SERVER_CONTROLLER = GameServerController.from_environment(logger)
+GAME_SERVER_COMMAND_LOCK = asyncio.Lock()
+GAME_SERVER_COMMAND_MESSAGE_IDS: set[int] = set()
+CAMPAIGN_OPERATOR_IDS = parse_campaign_user_ids(
+    os.environ.get("CAMPAIGN_CONTROL_USER_IDS", "")
+)
+CAMPAIGN_DOWNLOAD_PUBLISHER = CampaignDownloadPublisher.from_environment(logger)
+CAMPAIGN_COMMAND_LOCK = asyncio.Lock()
+CAMPAIGN_COMMAND_MESSAGE_IDS: set[int] = set()
+RESEARCH_RUN_CONTROLLER = ResearchRunController.from_environment(logger)
+RESEARCH_RUN_COMMAND_LOCK = asyncio.Lock()
+RESEARCH_RUN_COMMAND_MESSAGE_IDS: set[int] = set()
+MMF_PARENT_GROUP_ID = 40725
+MMF_COMMAND_LOCK = asyncio.Lock()
+MMF_COMMAND_MESSAGE_IDS: set[int] = set()
+
+
+class MessageContentProxy:
+    """Expose one deterministic command while preserving Discord message metadata."""
+
+    def __init__(self, message: Any, content: str):
+        self._message = message
+        self.content = content
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._message, name)
 
 BOB_ANNOUNCEMENT_CHANNEL_ID = 772954142075387914
 BOB_ANNOUNCER_USER_ID = 373957009617453057
 
 DOWNLOAD_STORAGE_DIR = (BASE_DIR / "downloads").resolve()
 DOWNLOAD_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-DOWNLOAD_BASE_URL = "http://discorddownloads.atlas3dss.com"
+DOWNLOAD_BASE_URL = os.environ.get(
+    "DOWNLOAD_BASE_URL",
+    "https://discorddownloads.atlas3dss.com",
+).rstrip("/")
 DOWNLOAD_TTL_SECONDS = 1800
+CONTEXT_UP_EMOJIS = {"⬆️", "⬆", "🔼", "↑"}
+CONTEXT_DOWN_EMOJIS = {"⬇️", "⬇", "🔽", "↓"}
+BOB_IMAGE_FOLLOWUP_EMOJI = "👍"
+TYPING_HEARTBEAT_SECONDS = 9.0
+TYPING_RATE_LIMIT_BACKOFF_SECONDS = 30.0
+TYPING_NEXT_ALLOWED_AT: dict[int, float] = {}
+STABILITY_STATUS_POLL_SECONDS = 60
+STABILITY_STATUS_FAILURE_LIMIT = 2
+
+
+def preview_text(text: Any, limit: int = 200) -> str:
+    """Return a compact one-line preview for safe log output."""
+    if text is None:
+        return ""
+    compact = re.sub(r"\s+", " ", str(text)).strip()
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 3] + "..."
+
+
+def bob_message_looks_like_image_followup(text: str | None) -> bool:
+    """Heuristic for Bob DM follow-ups that likely intend to edit the last image."""
+    if not text:
+        return False
+
+    normalized = re.sub(r"\s+", " ", text).strip().lower()
+    if not normalized:
+        return False
+
+    fresh_image_phrases = (
+        "generate an image",
+        "create an image",
+        "make an image",
+        "make me an image",
+        "draw an image",
+        "render an image",
+        "new image",
+        "from scratch",
+    )
+    if any(phrase in normalized for phrase in fresh_image_phrases):
+        return False
+
+    strong_edit_cues = (
+        "edit",
+        "change",
+        "replace",
+        "remove",
+        "swap",
+        "instead",
+        "keep the",
+        "same but",
+        "make it",
+        "turn it",
+        "turn the",
+        "background",
+        "foreground",
+        "use the last",
+        "use the same",
+        "keep it",
+    )
+    if any(cue in normalized for cue in strong_edit_cues):
+        return True
+
+    modifier_cues = ("more ", "less ", "bigger", "smaller", "move ", "add ")
+    visual_targets = (
+        "background",
+        "foreground",
+        "color",
+        "lighting",
+        "pose",
+        "face",
+        "hair",
+        "eyes",
+        "expression",
+        "outfit",
+        "clothes",
+        "earrings",
+        "jewelry",
+        "scene",
+        "sky",
+        "planet",
+        "style",
+        "camera",
+        "angle",
+    )
+    return any(cue in normalized for cue in modifier_cues) and any(
+        target in normalized for target in visual_targets
+    )
+
+
+def bob_recent_image_is_safe_implicit_followup(
+    image_info: dict[str, Any] | None,
+    *,
+    max_age_minutes: int = 90,
+) -> bool:
+    """Only auto-reuse a DM image when it is recent enough to avoid hijacking normal chat."""
+    if not image_info:
+        return False
+
+    timestamp = image_info.get("timestamp")
+    if not timestamp:
+        return False
+
+    try:
+        normalized_timestamp = str(timestamp).replace("Z", "+00:00")
+        parsed_timestamp = datetime.fromisoformat(normalized_timestamp)
+    except ValueError:
+        logger.debug("Bob could not parse recent image timestamp %r for implicit follow-up.", timestamp)
+        return False
+
+    if parsed_timestamp.tzinfo is None:
+        parsed_timestamp = parsed_timestamp.replace(tzinfo=timezone.utc)
+
+    image_age = datetime.now(timezone.utc) - parsed_timestamp
+    return image_age <= timedelta(minutes=max_age_minutes)
 
 # Required API keys and tokens (OpenAI client uses OPENAI_API_KEY env var automatically)
 ANTHROPIC_API_KEY = os.environ['ANTHROPIC_API_KEY']
@@ -79,7 +270,6 @@ CLAUDE_BOT_TOKEN = os.environ['CLAUDE_BOT_TOKEN']
 TOMMY_BOT_TOKEN = os.environ['TOMMY_BOT_TOKEN']
 BOB_BOT_TOKEN = os.environ['BOB_BOT_TOKEN']
 GEORGE_BOT_TOKEN = os.environ['GEORGE_BOT_TOKEN']
-SYBIL_BOT_TOKEN = os.environ['SYBIL_BOT_TOKEN']
 IDEAOGRAM_API_KEY = os.environ.get('IDEAOGRAM_API_KEY', '')
 
 # Configure Gemini
@@ -92,7 +282,7 @@ def start_server():
     Returns:
         threading.Thread: The server thread instance
     """
-    port = int(os.environ.get('PORT', 80))
+    port = int(os.environ.get('PORT', 8080))
     os.environ['PORT'] = str(port)
 
     from server import run_server
@@ -115,8 +305,16 @@ async def fetch_messages(
     """
     Fetch recent messages from a given channel or thread.
     Delegates to the optimized utility function with shared HTTP session.
+    Also backfills the local message DB with every fetch.
     """
-    return await utils_fetch_messages(channel_id, bot_token, total_limit, exclude_last)
+    results = await utils_fetch_messages(channel_id, bot_token, total_limit, exclude_last)
+    if results:
+        try:
+            db = get_message_db()
+            db.bulk_store_from_api(channel_id, results)
+        except Exception as e:
+            logger.warning("Failed to backfill message DB: %s", e)
+    return results
 
 def upload_to_gemini(path, mime_type=None):
     """
@@ -177,21 +375,17 @@ class MultiBot(discord.Client):
         self.get_response = get_response_func
         self.token = token
         self.memory = {}
-        self.generated_videos = {}
         self.allowed_users = allowed_users
         self.allowed_channels = allowed_channels
         self.ai_users = {
-            1170147847719616542: "Tommy",
+            1082162256235737138: "Tommy",
             1128960694172258344: "Bob",
             1215201664974331904: "Claude",
-            1317683969847988295: "George",
-            1321179670649114714: "Sybil"
+            1317683969847988295: "Kevin the Klanker"
         }
         # Image processing attributes
         self.supported_image_types = ['.png', '.jpg', '.jpeg']
         self.client = kwargs.get('openai_client')  # Optional OpenAI client for image processing
-        # Message queue for async processing
-        self.message_queue = asyncio.Queue() if kwargs.get('use_queue') else None
         # User mention handling
         self.user_map = {}
 
@@ -202,7 +396,20 @@ class MultiBot(discord.Client):
         # Per-bot concurrency semaphore — allows parallel LLM calls up to this limit
         self.llm_semaphore = asyncio.Semaphore(5)
 
+        # RUBIN_BRIDGE_INTEGRATION_V1: exact-channel transport; Grok remains elsewhere.
+        if self.name == "Tommy":
+            self.vera_rubin_bridge = VeraRubinBridge(logger)
+            self.one_shot_download_store = OneShotDownloadStore.from_environment()
+            self.one_shot_download_watch_task: asyncio.Task | None = None
+
         if self.name == "Bob":
+            self.arc_bob_router = ArcBobRouter.from_environment(logger)
+            self.palworld_arc_link = PalworldArcLink.from_environment(
+                logger,
+                game_server_controller=GAME_SERVER_CONTROLLER,
+            )
+            self.bobbler_intake = BobblerIntake.from_environment(logger)
+            self.worker_tax_intake = WorkerTaxIntakeBridge.from_environment(logger)
             self.announcement_channel_id = BOB_ANNOUNCEMENT_CHANNEL_ID
             self.announcement_author_id = BOB_ANNOUNCER_USER_ID
             self.campaign_dir = Path("campaign_data")
@@ -214,6 +421,13 @@ class MultiBot(discord.Client):
             self.campaign_locks = {}
             self.campaign_registry_lock = asyncio.Lock()
             self.contact_prompted = set()
+            self.bob_followup_images = {}
+            self.stability_watch_task: asyncio.Task | None = None
+            self.stability_notified_states: set[tuple[str, str]] = set()
+            self.stability_notice_delivered: set[str] = set()
+            self.stability_poll_failures = 0
+            self.stability_last_tunnel_alert_at = 0.0
+            self.mmf_coordinator = MMFCoordinatorClient.from_environment(logger)
 
     async def setup_hook(self):
         """Setup hook for Discord.py."""
@@ -272,6 +486,32 @@ class MultiBot(discord.Client):
                     self.user_to_campaign[user_id] = message_id
 
             self.campaign_user_cache[message_id] = user_set
+            download_links = []
+            for raw_link in entry.get("download_links", []):
+                if not isinstance(raw_link, dict):
+                    continue
+                url = raw_link.get("url")
+                filename = raw_link.get("filename")
+                size = raw_link.get("size")
+                if (
+                    isinstance(url, str)
+                    and url.startswith(
+                        "https://discorddownloads.atlas3dss.com/campaign-files/"
+                    )
+                    and isinstance(filename, str)
+                    and filename
+                    and isinstance(size, int)
+                    and size >= 0
+                ):
+                    download_links.append(
+                        {
+                            "url": url,
+                            "filename": filename,
+                            "size": size,
+                            "published_at": raw_link.get("published_at"),
+                            "published_by": raw_link.get("published_by"),
+                        }
+                    )
             self.campaigns[message_id] = {
                 "message_id": message_id,
                 "channel_id": channel_id,
@@ -279,7 +519,16 @@ class MultiBot(discord.Client):
                 "created_at": entry.get("created_at"),
                 "db_path": str(db_path),
                 "model_name": entry.get("model_name"),
-                "content": entry.get("content", "")
+                "content": entry.get("content", ""),
+                "status": (
+                    entry.get("status")
+                    if entry.get("status") in {"active", "ended"}
+                    else "active"
+                ),
+                "started_by": entry.get("started_by"),
+                "ended_at": entry.get("ended_at"),
+                "ended_by": entry.get("ended_by"),
+                "download_links": download_links,
             }
 
         if self.campaigns:
@@ -300,12 +549,36 @@ class MultiBot(discord.Client):
                     "created_at": campaign.get("created_at"),
                     "db_path": campaign.get("db_path"),
                     "model_name": campaign.get("model_name"),
-                    "content": campaign.get("content", "")
+                    "content": campaign.get("content", ""),
+                    "status": campaign.get("status", "active"),
+                    "started_by": campaign.get("started_by"),
+                    "ended_at": campaign.get("ended_at"),
+                    "ended_by": campaign.get("ended_by"),
+                    "download_links": campaign.get("download_links", []),
                 })
 
             payload.sort(key=lambda item: item.get("created_at") or "")
             serialized = json.dumps(payload, indent=2)
-            await asyncio.to_thread(self.campaign_registry_path.write_text, serialized)
+
+            def _write_atomically():
+                fd, temp_name = tempfile.mkstemp(
+                    prefix=".campaigns.",
+                    suffix=".tmp",
+                    dir=self.campaign_registry_path.parent,
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
+                        temp_file.write(serialized)
+                        temp_file.write("\n")
+                        temp_file.flush()
+                        os.fsync(temp_file.fileno())
+                    os.replace(temp_name, self.campaign_registry_path)
+                except Exception:
+                    with suppress(OSError):
+                        os.unlink(temp_name)
+                    raise
+
+            await asyncio.to_thread(_write_atomically)
 
     def sanitize_announcement_content(self, message: discord.Message) -> str:
         """Remove Bob mentions and trim whitespace for easier parsing."""
@@ -436,27 +709,44 @@ class MultiBot(discord.Client):
         )
         dm_text = (dm_text or "").strip()
         if not dm_text:
-            return fallback
+            dm_text = fallback
 
         dm_text = dm_text.replace("Bob_the_builder", "Bob")
+        download_links = campaign.get("download_links", [])
+        if download_links:
+            lines = ["", "Immediate downloads:"]
+            for link in download_links:
+                lines.append(
+                    f"• {link['filename']} ({human_size(link['size'])})\n"
+                    f"  {link['url']}"
+                )
+            dm_text = f"{dm_text}\n" + "\n".join(lines)
         return dm_text
 
     def compose_contact_acknowledgement(
         self,
         campaign: dict,
         email: str | None = None,
-        mmf_username: str | None = None
+        mmf_username: str | None = None,
+        automation_state: str = "logged",
     ) -> str:
         model_name = campaign.get("model_name") or "the drop"
-        if email and mmf_username:
-            contact_line = f"your email ({email}) and MyMiniFactory username ({mmf_username})"
-        elif email:
-            contact_line = f"{email}"
-        else:
-            contact_line = f"your MyMiniFactory username ({mmf_username})"
+        if automation_state == "queued":
+            return (
+                f"Perfect, I’ve securely logged your MMF details for {model_name} "
+                "and queued your child-subgroup access plus redeem email. The email "
+                "is the completion notice; nothing was added to the parent group."
+            )
+        if automation_state == "not_linked":
+            return (
+                f"Perfect, I’ve securely logged your MMF details for {model_name}. "
+                "Arc still needs to link that campaign to its child subgroup before "
+                "Bob can queue access; you do not need to resend your details."
+            )
         return (
-            f"Perfect, I’ve logged {contact_line} for {model_name}. "
-            "We’ll get your MMF access sorted and follow up once it’s live."
+            f"Perfect, I’ve securely logged your MMF details for {model_name}. "
+            "The automation path is temporarily unavailable, so no access change "
+            "was attempted; Arc can safely retry it."
         )
 
     async def ensure_campaign_db(self, db_path: Path):
@@ -563,17 +853,24 @@ class MultiBot(discord.Client):
 
         return await asyncio.to_thread(_load)
 
-    async def register_announcement_campaign(self, message: discord.Message):
-        """Create a new campaign tied to the announcement Bob was tagged in."""
+    async def register_announcement_campaign(
+        self,
+        message: discord.Message,
+        *,
+        started_by_user_id: int | None = None,
+    ) -> dict | None:
+        """Create or reactivate a campaign tied to an announcement message."""
         if self.name != "Bob":
-            return
+            return None
 
         sanitized = self.sanitize_announcement_content(message)
         model_name = self.extract_model_name(sanitized)
         event_timestamp = message.created_at or datetime.now(timezone.utc)
         created_at = event_timestamp.isoformat()
         db_filename = f"{event_timestamp.strftime('%Y-%m-%d')}_{message.id}_DB.sqlite3"
-        db_path = self.campaign_dir / db_filename
+        existing = self.campaigns.get(message.id, {})
+        db_path = Path(existing.get("db_path") or self.campaign_dir / db_filename)
+        started_by = started_by_user_id or message.author.id
 
         await self.ensure_campaign_db(db_path)
         await self.write_campaign_metadata(
@@ -583,7 +880,11 @@ class MultiBot(discord.Client):
                 "source_message_id": str(message.id),
                 "source_channel_id": str(message.channel.id),
                 "created_at": created_at,
-                "content": sanitized
+                "content": sanitized,
+                "status": "active",
+                "started_by": str(started_by),
+                "ended_at": "",
+                "ended_by": "",
             }
         )
 
@@ -594,7 +895,12 @@ class MultiBot(discord.Client):
             "created_at": created_at,
             "db_path": str(db_path),
             "model_name": model_name,
-            "content": sanitized
+            "content": sanitized,
+            "status": "active",
+            "started_by": started_by,
+            "ended_at": None,
+            "ended_by": None,
+            "download_links": list(existing.get("download_links", [])),
         }
 
         self.campaigns[message.id] = campaign
@@ -612,10 +918,12 @@ class MultiBot(discord.Client):
         await self.persist_campaign_registry()
 
         logger.info(
-            "Registered new Bob announcement campaign for message %s (model: %s).",
+            "Activated Bob announcement campaign message=%s model=%s operator=%s.",
             message.id,
-            model_name or "unspecified"
+            model_name or "unspecified",
+            started_by,
         )
+        return campaign
 
     async def record_campaign_dm_status(
         self,
@@ -725,12 +1033,17 @@ class MultiBot(discord.Client):
 
         await asyncio.to_thread(_update)
 
-    def get_most_recent_campaign(self) -> dict | None:
-        """Return the most recently registered campaign."""
-        if not self.campaigns:
+    def get_most_recent_campaign(self, *, active_only: bool = False) -> dict | None:
+        """Return the most recently registered campaign, optionally active only."""
+        campaigns = [
+            campaign
+            for campaign in self.campaigns.values()
+            if not active_only or campaign_is_active(campaign)
+        ]
+        if not campaigns:
             return None
         return max(
-            self.campaigns.values(),
+            campaigns,
             key=lambda campaign: campaign.get("created_at") or "",
             default=None
         )
@@ -982,6 +1295,8 @@ class MultiBot(discord.Client):
         is_allowed_user = user_id in self.allowed_users
         content = message.content or ""
         email, mmf_username = await self.llm_extract_contact_details(content)
+        email = normalize_mmf_email(email)
+        mmf_username = normalize_mmf_username(mmf_username)
 
         if not email and not mmf_username:
             if is_allowed_user:
@@ -1006,10 +1321,25 @@ class MultiBot(discord.Client):
         self.contact_prompted.discard(user_id)
         self.user_to_campaign.pop(user_id, None)
 
+        automation_state = "unavailable"
+        result = await self.mmf_coordinator.submit_contact(
+            campaign_id=campaign_id,
+            parent_group_id=MMF_PARENT_GROUP_ID,
+            email=email,
+            mmf_username=mmf_username,
+            discord_user_id=user_id,
+            created_by=MMF_ARC_DISCORD_ID,
+        )
+        if result.status == "waiting_binding":
+            automation_state = "not_linked"
+        elif result.status in {"queued", "already_known"}:
+            automation_state = "queued"
+
         acknowledgement = self.compose_contact_acknowledgement(
             campaign,
             email=email,
-            mmf_username=mmf_username
+            mmf_username=mmf_username,
+            automation_state=automation_state,
         )
         try:
             await message.channel.send(acknowledgement)
@@ -1024,7 +1354,7 @@ class MultiBot(discord.Client):
             return
 
         campaign = self.campaigns.get(payload.message_id)
-        if not campaign:
+        if not campaign or not campaign_is_active(campaign):
             return
 
         is_allowed_user = payload.user_id in self.allowed_users
@@ -1105,6 +1435,1905 @@ class MultiBot(discord.Client):
     async def on_ready(self):
         """Called when the bot is ready."""
         logger.info(f"{self.name} bot is ready and connected to Discord!")
+        if self.name == "Tommy":
+            await self.vera_rubin_bridge.start(self)
+            if (
+                self.one_shot_download_store is not None
+                and (
+                    self.one_shot_download_watch_task is None
+                    or self.one_shot_download_watch_task.done()
+                )
+            ):
+                self.one_shot_download_watch_task = asyncio.create_task(
+                    self._one_shot_download_watch_loop(),
+                    name="tommy-one-shot-download-watch",
+                )
+        if self.name == "Bob":
+            await self.palworld_arc_link.start(self)
+        if self.name == "Bob" and self.worker_tax_intake.enabled:
+            try:
+                await self.worker_tax_intake.send_approved_outbox(self)
+            except Exception:
+                # Do not include provider errors or candidate content in logs.
+                logger.error("Bob worker-tax outbox blocked: unexpected_failure.")
+        if (
+            self.name == "Bob"
+            and GAME_SERVER_CONTROLLER.is_configured()
+            and (
+                self.stability_watch_task is None
+                or self.stability_watch_task.done()
+            )
+        ):
+            self.stability_watch_task = asyncio.create_task(
+                self._stability_watch_loop(),
+                name="bob-palworld-stability-watch",
+            )
+
+    async def _one_shot_download_watch_loop(self) -> None:
+        """Deliver one-shot link notices through Tommy without an LLM call."""
+        store = self.one_shot_download_store
+        if store is None:
+            return
+        while not self.is_closed():
+            notice = None
+            try:
+                notice = await asyncio.to_thread(store.claim_notice)
+                if notice is None:
+                    await asyncio.sleep(5)
+                    continue
+                user = self.get_user(notice.recipient_id)
+                if user is None:
+                    user = await self.fetch_user(notice.recipient_id)
+                await user.send(
+                    notice.message,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                await asyncio.to_thread(store.finish_notice, notice, sent=True)
+                logger.info(
+                    "Tommy delivered a %s one-shot notice to user %s.",
+                    notice.kind,
+                    notice.recipient_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if notice is not None:
+                    await asyncio.to_thread(store.finish_notice, notice, sent=False)
+                logger.warning("Tommy could not deliver a one-shot download notice.")
+                await asyncio.sleep(5)
+
+    async def _send_arc_stability_dm(self, content: str) -> bool:
+        """Send one operational DM without routing it through an LLM or history."""
+        user_id = GAME_SERVER_CONTROLLER.alert_user_id
+        if not user_id:
+            return False
+        try:
+            user = self.get_user(user_id)
+            if user is None:
+                user = await self.fetch_user(user_id)
+            await user.send(content)
+        except discord.HTTPException:
+            logger.warning("Bob could not deliver a Palworld stability DM to Arc.")
+            return False
+        except Exception:
+            logger.warning("Bob stability DM failed with an unexpected Discord error.")
+            return False
+        return True
+
+    @staticmethod
+    def _stability_reason_text(reason: str) -> str:
+        return {
+            "api-unresponsive": "the Palworld health interface stopped responding",
+            "server-clock-stalled": "the server clock stopped advancing",
+            "server-fps-critical": "server tick performance stayed critically low",
+            "server-fps-degraded": "server tick performance stayed degraded",
+            "restart-cooldown": "another sustained stability issue",
+            "recovery-failed": "the automatic recovery sequence",
+            "notification-unavailable": "the stability notification path",
+        }.get(reason, "a sustained Palworld stability issue")
+
+    def _stability_event_message(
+        self,
+        status: StabilityWatchStatus,
+        now_epoch: int,
+    ) -> str | None:
+        reason = self._stability_reason_text(status.reason)
+        if status.event_state == "pending":
+            if status.deadline:
+                remaining = max(0, status.deadline - now_epoch)
+                return (
+                    f"Palworld stability warning: {reason}. A clean automatic "
+                    f"reboot is pending (about {remaining} seconds remain). DM me "
+                    "exactly `!DENY` before the window closes to cancel it."
+                )
+            return (
+                f"Palworld stability warning: {reason}. I have paused the automatic "
+                "reboot until this DM reaches you. Your full two-minute veto window "
+                "begins now; DM me exactly `!DENY` before it closes to cancel. If it "
+                "runs, I will request a live save, take a filesystem backup, restart, "
+                "and verify readiness."
+            )
+        if status.event_state == "executing":
+            return (
+                "The Palworld stability reboot is starting now. The `!DENY` window "
+                "has closed; I am requesting a save, taking the backup, and verifying "
+                "the restart."
+            )
+        if status.event_state == "completed":
+            save_note = (
+                "The live save request succeeded before the backup."
+                if status.save_ok
+                else "The live save interface did not answer, so the clean stop and "
+                "filesystem backup provided the save point instead."
+            )
+            return f"Palworld recovered and is ready again. {save_note}"
+        if status.event_state == "denied":
+            return (
+                "The pending Palworld stability reboot was cancelled with `!DENY`; "
+                "the server remains online."
+            )
+        if status.event_state == "failed":
+            return (
+                f"Palworld needs attention: {reason} did not complete safely. "
+                "No further automatic restart will be attempted until the watcher "
+                "detects a fresh sustained issue."
+            )
+        if status.event_state == "suppressed":
+            return (
+                "Palworld showed another sustained stability issue, but I skipped "
+                "the automatic reboot because one already ran within the six-hour "
+                "safety cooldown."
+            )
+        return None
+
+    async def _notify_stability_status(self, status: StabilityWatchStatus) -> None:
+        if not status.event_id or not status.event_state:
+            return
+        now_epoch = int(datetime.now(timezone.utc).timestamp())
+        if (
+            status.event_state != "pending"
+            and (
+                status.updated_at <= 0
+                or now_epoch - status.updated_at > 15 * 60
+                or status.updated_at - now_epoch > 60
+            )
+        ):
+            return
+
+        key = (status.event_id, status.event_state)
+        if key not in self.stability_notified_states:
+            message = self._stability_event_message(status, now_epoch)
+            if message is None or not await self._send_arc_stability_dm(message):
+                return
+            self.stability_notified_states.add(key)
+            if status.event_state == "pending":
+                self.stability_notice_delivered.add(status.event_id)
+            if len(self.stability_notified_states) > 256:
+                self.stability_notified_states = {key}
+
+        if (
+            status.event_state == "pending"
+            and status.deadline == 0
+            and status.event_id in self.stability_notice_delivered
+        ):
+            result = await GAME_SERVER_CONTROLLER.arm_stability_reboot()
+            if result.status not in {"armed", "already_armed"}:
+                logger.warning(
+                    "Bob delivered Arc's stability notice but the two-minute window "
+                    "is not armed yet; status=%s.",
+                    result.status,
+                )
+
+    async def _stability_watch_loop(self) -> None:
+        """Poll the private watcher and DM Arc only on new operational states."""
+        while not self.is_closed():
+            status: StabilityWatchStatus | None = None
+            try:
+                status = await GAME_SERVER_CONTROLLER.stability_status()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Bob's Palworld stability polling loop recovered from an error."
+                )
+
+            if status is None:
+                self.stability_poll_failures += 1
+                loop_now = asyncio.get_running_loop().time()
+                if (
+                    self.stability_poll_failures >= STABILITY_STATUS_FAILURE_LIMIT
+                    and (
+                        self.stability_last_tunnel_alert_at == 0
+                        or loop_now - self.stability_last_tunnel_alert_at >= 60 * 60
+                    )
+                ):
+                    delivered = await self._send_arc_stability_dm(
+                        "Palworld watcher warning: Bob cannot currently reach the "
+                        "private stability monitor. No new automatic reboot can be "
+                        "armed without your Discord notice, but manual `!reboot` "
+                        "remains available."
+                    )
+                    if delivered:
+                        self.stability_last_tunnel_alert_at = loop_now
+            else:
+                self.stability_poll_failures = 0
+                try:
+                    await self._notify_stability_status(status)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Bob could not process a Palworld stability state update."
+                    )
+            await asyncio.sleep(STABILITY_STATUS_POLL_SECONDS)
+
+    async def _send_typing_once(self, message) -> None:
+        """Send one typing heartbeat without letting typing rate limits break responses."""
+        channel = message.channel
+        channel_id = getattr(channel, "id", None)
+        if channel_id is None:
+            return
+
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        next_allowed_at = TYPING_NEXT_ALLOWED_AT.get(channel_id, 0.0)
+        if now < next_allowed_at:
+            return
+
+        TYPING_NEXT_ALLOWED_AT[channel_id] = now + TYPING_HEARTBEAT_SECONDS
+        try:
+            await channel.typing()
+        except discord.HTTPException as exc:
+            if getattr(exc, "status", None) == 429:
+                TYPING_NEXT_ALLOWED_AT[channel_id] = loop.time() + TYPING_RATE_LIMIT_BACKOFF_SECONDS
+                logger.warning(
+                    "%s skipped typing heartbeat in channel %s after Discord rate limited typing.",
+                    self.name,
+                    channel_id,
+                )
+                return
+            raise
+        except Exception as exc:
+            logger.debug(
+                "%s skipped typing heartbeat in channel %s: %s",
+                self.name,
+                channel_id,
+                exc,
+            )
+
+    async def _typing_heartbeat(self, message, response_task: asyncio.Task) -> None:
+        """Keep a visible typing indicator while a response task is still running."""
+        while not response_task.done():
+            await self._send_typing_once(message)
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(response_task),
+                    timeout=TYPING_HEARTBEAT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                continue
+
+    async def _run_response_task_with_typing(self, message, response_args, message_id: int) -> None:
+        """Run the LLM response with a non-fatal, throttled typing heartbeat."""
+        task = asyncio.create_task(self.process_llm_response_task(message, response_args))
+        self.active_response_tasks[message_id] = task
+        typing_task = asyncio.create_task(self._typing_heartbeat(message, task))
+
+        try:
+            await task
+        finally:
+            typing_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await typing_task
+
+    def _response_starts_with_author_mention(self, response_text: str, message) -> bool:
+        """Return True when the response already starts by addressing the author."""
+        if not response_text or not message:
+            return False
+
+        stripped = response_text.lstrip()
+        if not stripped:
+            return False
+
+        mention_variants = {
+            message.author.mention,
+            f"<@{message.author.id}>",
+            f"<@!{message.author.id}>",
+        }
+        if any(stripped.startswith(variant) for variant in mention_variants):
+            return True
+
+        raw_variants = {f"@{message.author.name.lower()}"}
+        display_name = getattr(message.author, "display_name", None)
+        if display_name:
+            raw_variants.add(f"@{display_name.lower()}")
+        global_name = getattr(message.author, "global_name", None)
+        if global_name:
+            raw_variants.add(f"@{global_name.lower()}")
+
+        first_token = stripped.split(None, 1)[0].rstrip(":,")
+        return first_token.lower() in raw_variants
+
+    def format_outgoing_text(self, content, message=None, mention_author: bool = True) -> str | None:
+        """Normalize bot output into a Discord-safe text payload."""
+        if content is None:
+            return None
+
+        response_text = str(content).replace("\\n", "\n").strip()
+        if not response_text:
+            return None
+
+        if message is not None:
+            response_text = self.replace_user_mentions(response_text, message)
+            if mention_author and not self._response_starts_with_author_mention(response_text, message):
+                response_text = f"{message.author.mention} {response_text}"
+
+        return response_text
+
+    def _history_limit_for_message(self, message, *, has_attachments: bool = False) -> int:
+        """Choose a history window based on channel type and request complexity."""
+        content_lower = (message.content or "").lower()
+        is_dm = isinstance(message.channel, discord.DMChannel)
+        is_authorized = message.author.id in self.allowed_users
+
+        if any(
+            phrase in content_lower
+            for phrase in ("full context", "full history", "entire history", "entire thread")
+        ):
+            return 150
+
+        if has_attachments:
+            return 80 if is_dm else 50
+
+        if self.name == "Claude":
+            return 50 if (is_dm or is_authorized) else 25
+        if self.name == "George":
+            return 40 if is_dm else 25
+        if self.name == "Bob":
+            return 40 if (is_dm and is_authorized) else 25 if is_dm else 15
+
+        return 25 if is_dm else 15
+
+    async def build_history_context(self, message, *, has_attachments: bool = False):
+        """Fetch history once using the shared policy and return raw + formatted forms."""
+        limit = self._history_limit_for_message(message, has_attachments=has_attachments)
+        is_dm = isinstance(message.channel, discord.DMChannel)
+        is_authorized = message.author.id in self.allowed_users
+        logger.info(
+            "History fetch policy: bot=%s limit=%s is_dm=%s is_authorized=%s attachments=%s user_id=%s",
+            self.name,
+            limit,
+            is_dm,
+            is_authorized,
+            has_attachments,
+            message.author.id,
+        )
+        channel_history = await fetch_messages(message.channel.id, self.token, total_limit=limit)
+        db = get_message_db()
+        context_marker = db.get_context_marker(self._context_storage_key(message.channel.id))
+        if context_marker:
+            mode = (context_marker.get("mode") or "cutoff").lower()
+            cutoff_message_id = context_marker.get("cutoff_message_id")
+            if mode == "constrained":
+                if (
+                    not context_marker.get("forced_start_message_id")
+                    or not context_marker.get("forced_end_message_id")
+                ):
+                    context_marker = await self._backfill_constrained_markers_from_reactions(
+                        message.channel,
+                        marker=context_marker,
+                    )
+
+                appended_history = []
+                for history_message in channel_history:
+                    try:
+                        if cutoff_message_id and int(history_message.get("message_id", 0)) > int(cutoff_message_id):
+                            appended_history.append(history_message)
+                    except (TypeError, ValueError):
+                        appended_history.append(history_message)
+
+                forced_history = []
+                start_message_id = context_marker.get("forced_start_message_id")
+                end_message_id = context_marker.get("forced_end_message_id")
+                if start_message_id and end_message_id:
+                    try:
+                        forced_history = db.get_messages_between(
+                            message.channel.id,
+                            start_message_id,
+                            end_message_id,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "%s failed to load constrained range for channel %s: %s",
+                            self.name,
+                            message.channel.id,
+                            exc,
+                        )
+
+                merged_history = {
+                    str(item.get("message_id")): item
+                    for item in forced_history + appended_history
+                }
+                channel_history = sorted(
+                    merged_history.values(),
+                    key=lambda item: int(item.get("message_id", 0)),
+                )
+                logger.info(
+                    "%s applied constrained context for channel %s cutoff=%s start=%s end=%s forced=%s appended=%s total=%s",
+                    self.name,
+                    message.channel.id,
+                    cutoff_message_id,
+                    start_message_id,
+                    end_message_id,
+                    len(forced_history),
+                    len(appended_history),
+                    len(channel_history),
+                )
+            else:
+                filtered_history = []
+                for history_message in channel_history:
+                    try:
+                        if int(history_message.get("message_id", 0)) > int(cutoff_message_id):
+                            filtered_history.append(history_message)
+                    except (TypeError, ValueError):
+                        filtered_history.append(history_message)
+
+                logger.info(
+                    "%s applied context marker for channel %s cutoff_message_id=%s kept=%s/%s",
+                    self.name,
+                    message.channel.id,
+                    cutoff_message_id,
+                    len(filtered_history),
+                    len(channel_history),
+                )
+                channel_history = filtered_history
+
+        history_text = self.format_history(channel_history)
+        self.build_user_map(channel_history)
+        return channel_history, history_text
+
+    def clear_runtime_context(self, channel_id: int) -> None:
+        """Clear in-memory per-channel state without touching archived message history."""
+        self.memory.pop(channel_id, None)
+        if hasattr(self, "conversation_memory"):
+            self.conversation_memory.pop(channel_id, None)
+
+    def _context_scope_label(self, channel) -> str:
+        """Human-readable scope label for a channel or DM."""
+        if isinstance(channel, discord.DMChannel):
+            return "this DM"
+        if isinstance(channel, discord.Thread):
+            return f"this thread ({channel.name})"
+        channel_name = getattr(channel, "name", None)
+        if channel_name:
+            return f"#{channel_name}"
+        return "this channel"
+
+    def _context_storage_key(self, channel_id: int) -> str:
+        """Persist context state per bot per channel/DM."""
+        return f"{self.name}:{channel_id}"
+
+    def _context_message_jump_url(self, channel, message_id: int | str | None) -> str | None:
+        """Build a Discord jump URL for a message in a DM, channel, or thread."""
+        if not message_id:
+            return None
+        guild = getattr(channel, "guild", None)
+        guild_id = guild.id if guild else "@me"
+        return f"https://discord.com/channels/{guild_id}/{channel.id}/{message_id}"
+
+    def _format_context_marker_status(self, channel, *, label: str, emoji: str, message_id: int | str | None) -> str:
+        """Render a readable status line for a constrained context marker."""
+        if not message_id:
+            return f"{emoji} {label}: `unset`"
+        jump_url = self._context_message_jump_url(channel, message_id)
+        return f"{emoji} {label}: message `{message_id}` <{jump_url}>"
+
+    def _normalize_context_action(self, raw_action: str) -> str:
+        """Map context command aliases and common typos to canonical actions."""
+        action = raw_action.lower().strip()
+        if action in {"status", "show"}:
+            return "status"
+        if action in {"reset", "clean", "clearhere"}:
+            return "reset"
+        if action in {"clear", "off", "disable"}:
+            return "clear"
+        if action in {"release", "relase"}:
+            return "release"
+        if action in {"constrain", "constraint", "constain", "constaint", "constrained"}:
+            return "constrain"
+        return action
+
+    async def _backfill_constrained_markers_from_reactions(
+        self,
+        channel,
+        marker=None,
+        *,
+        force_rescan: bool = False,
+        updated_by_user_id: int | str | None = None,
+        updated_by_username: str | None = None,
+    ):
+        """Recover or resync constrained range markers from arrow reactions in history."""
+        context_key = self._context_storage_key(channel.id)
+        db = get_message_db()
+        marker = marker or db.get_context_marker(context_key)
+        if not marker or (marker.get("mode") or "").lower() != "constrained":
+            return marker
+
+        missing_start = force_rescan or not marker.get("forced_start_message_id")
+        missing_end = force_rescan or not marker.get("forced_end_message_id")
+        if not missing_start and not missing_end:
+            return marker
+
+        target_user_id = str(updated_by_user_id or marker.get("updated_by_user_id") or "")
+        cutoff_message_id = marker.get("cutoff_message_id")
+        start_message = None
+        end_message = None
+
+        try:
+            async for history_message in channel.history(limit=250, oldest_first=True):
+                try:
+                    if cutoff_message_id and int(history_message.id) >= int(cutoff_message_id):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+
+                has_up_marker = False
+                has_down_marker = False
+                for reaction in history_message.reactions:
+                    emoji = str(reaction.emoji)
+                    if emoji not in CONTEXT_UP_EMOJIS and emoji not in CONTEXT_DOWN_EMOJIS:
+                        continue
+                    try:
+                        async for reacting_user in reaction.users():
+                            if reacting_user.bot:
+                                continue
+                            if target_user_id and str(reacting_user.id) != target_user_id:
+                                continue
+                            if reacting_user.id not in self.allowed_users:
+                                continue
+                            if emoji in CONTEXT_UP_EMOJIS:
+                                has_up_marker = True
+                            if emoji in CONTEXT_DOWN_EMOJIS:
+                                has_down_marker = True
+                            break
+                    except Exception as exc:
+                        logger.warning(
+                            "%s failed reading users for reaction %s on message %s: %s",
+                            self.name,
+                            emoji,
+                            history_message.id,
+                            exc,
+                        )
+
+                # Prefer the most recent matching arrow by this user in case older markers remain.
+                if missing_start and has_up_marker:
+                    start_message = history_message
+                if missing_end and has_down_marker:
+                    end_message = history_message
+        except Exception as exc:
+            logger.warning(
+                "%s failed to scan channel %s for constrained reaction markers: %s",
+                self.name,
+                channel.id,
+                exc,
+            )
+            return marker
+
+        if not start_message and not end_message and not force_rescan:
+            logger.info(
+                "%s found no existing arrow reactions to backfill constrained context for channel %s",
+                self.name,
+                channel.id,
+            )
+            return marker
+
+        current_start = marker.get("forced_start_message_id")
+        current_end = marker.get("forced_end_message_id")
+        next_start = str(start_message.id) if start_message else None
+        next_end = str(end_message.id) if end_message else None
+        if current_start == next_start and current_end == next_end:
+            return marker
+
+        updated_marker = db.update_context_marker_range(
+            context_key,
+            start_message=start_message,
+            end_message=end_message,
+            clear_start=missing_start and start_message is None,
+            clear_end=missing_end and end_message is None,
+            updated_by_user_id=updated_by_user_id or marker.get("updated_by_user_id") or self.user.id,
+            updated_by_username=updated_by_username or marker.get("updated_by_username") or self.name,
+        )
+        logger.info(
+            "%s synchronized constrained markers for channel %s start=%s end=%s force_rescan=%s",
+            self.name,
+            channel.id,
+            getattr(start_message, "id", None),
+            getattr(end_message, "id", None),
+            force_rescan,
+        )
+        self.clear_runtime_context(channel.id)
+        return updated_marker or marker
+
+    async def _resolve_campaign_source_message(
+        self,
+        command_message: discord.Message,
+        argument: str,
+    ) -> discord.Message | None:
+        """Resolve an announcement from a reply, Discord link, or message ID."""
+        reference = getattr(command_message, "reference", None)
+        if not argument and reference and reference.message_id:
+            resolved = getattr(reference, "resolved", None)
+            if isinstance(resolved, discord.Message):
+                return resolved
+            channel = command_message.channel
+            try:
+                return await channel.fetch_message(reference.message_id)
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                return None
+
+        parsed = parse_message_reference(argument)
+        if not parsed:
+            return None
+        channel_id, message_id = parsed
+        channel_id = channel_id or self.announcement_channel_id
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(channel_id)
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                return None
+        if not hasattr(channel, "fetch_message"):
+            return None
+        try:
+            return await channel.fetch_message(message_id)
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            return None
+
+    def _campaign_from_target(
+        self,
+        command_message: discord.Message,
+        argument: str,
+        *,
+        active_only: bool,
+    ) -> dict | None:
+        """Resolve a tracked campaign without fetching arbitrary Discord content."""
+        message_id = None
+        reference = getattr(command_message, "reference", None)
+        if not argument and reference and reference.message_id:
+            message_id = reference.message_id
+        elif argument:
+            parsed = parse_message_reference(argument)
+            if parsed:
+                _, message_id = parsed
+
+        if message_id:
+            campaign = self.campaigns.get(message_id)
+            if campaign and (not active_only or campaign_is_active(campaign)):
+                return campaign
+            return None
+        return self.get_most_recent_campaign(active_only=active_only)
+
+    @staticmethod
+    def _campaign_label(campaign: dict) -> str:
+        return str(campaign.get("model_name") or "unnamed campaign")
+
+    async def _end_campaign(self, campaign: dict, operator_id: int) -> None:
+        ended_at = datetime.now(timezone.utc).isoformat()
+        campaign["status"] = "ended"
+        campaign["ended_at"] = ended_at
+        campaign["ended_by"] = operator_id
+        await self.write_campaign_metadata(
+            Path(campaign["db_path"]),
+            {
+                "status": "ended",
+                "ended_at": ended_at,
+                "ended_by": str(operator_id),
+            },
+        )
+
+    @staticmethod
+    async def _arc_update_status(status_message: Any, channel: Any, text: str) -> None:
+        try:
+            await status_message.edit(content=text)
+        except discord.HTTPException:
+            await channel.send(
+                text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+    async def _arc_wait_for_mmf_item(
+        self,
+        *,
+        job_id: str,
+        status_message: Any,
+        channel: Any,
+        group_name: str,
+        item_ref: str,
+    ) -> ArcToolResult:
+        terminal = {"completed", "manual_required", "failed", "not_found"}
+        result = None
+        for _ in range(45):
+            result = await self.mmf_coordinator.job_result(
+                job_id=job_id,
+                created_by=MMF_ARC_DISCORD_ID,
+            )
+            if result.status in terminal or result.status == "unavailable":
+                break
+            await asyncio.sleep(2)
+        if result is not None and result.status == "completed":
+            text = (
+                f"Done. **{item_ref}** is shared through child group "
+                f"**{group_name}**, and the child relationship was verified."
+            )
+            status = "completed"
+        elif result is not None and result.status == "manual_required":
+            explanations = {
+                "auth_required": "MyMiniFactory needs its private browser sign-in refreshed.",
+                "ambiguous": "More than one exact match exists.",
+                "not_found": "I could not find one exact Box or MyMiniFactory match.",
+                "source_ambiguous": "More than one exact Box match exists.",
+                "source_not_found": "I could not find that exact Box item.",
+                "endpoint_changed": "MyMiniFactory changed or rejected the derived route.",
+            }
+            detail = explanations.get(
+                result.code,
+                "The executor stopped because it could not verify the exact target.",
+            )
+            text = f"I did not change **{group_name}**. {detail}"
+            status = "manual_required"
+        elif result is not None and result.status == "failed":
+            text = (
+                f"I could not safely complete **{item_ref}** for **{group_name}**. "
+                "The bounded retries ended without an unverified change."
+            )
+            status = "failed"
+        else:
+            text = (
+                f"**{item_ref}** is safely queued for **{group_name}**. The private "
+                "executor has not returned a verified final result yet."
+            )
+            status = "queued"
+        await self._arc_update_status(status_message, channel, text)
+        return ArcToolResult(status, remember_group=True)
+
+    async def execute_arc_tool(self, message: Any, plan: ArcPlan) -> ArcToolResult:
+        """Execute one already-validated Arc plan through existing private tools."""
+        action = plan.action
+        palworld_commands = {
+            "palworld_restart": "!reboot",
+            "palworld_status": "!server",
+            "palworld_cancel_restart": "!deny",
+            "palworld_transfer": "!transfer",
+            "palworld_sync": "!sync",
+            "palworld_packages": "!packages",
+            "palworld_steam_update": "!steam_update",
+            "palworld_toggle": "!palworld",
+            "palworld_help": "!palworld help",
+        }
+        if action in palworld_commands:
+            proxy = MessageContentProxy(message, palworld_commands[action])
+            if action in {
+                "palworld_restart",
+                "palworld_status",
+                "palworld_cancel_restart",
+            }:
+                handled = await self.handle_game_server_command(proxy)
+            else:
+                handled = await self.palworld_arc_link.handle_message(
+                    proxy,
+                    bot_user_id=self.user.id,
+                )
+            return ArcToolResult("handled" if handled else "unavailable")
+
+        if action == "mmf_item":
+            group_name = plan.group_name or ""
+            item_ref = plan.item_ref or ""
+            source_ref = item_ref
+            object_ref = None
+            if item_ref.startswith("https://"):
+                parsed = urlsplit(item_ref)
+                if parsed.hostname in {"myminifactory.com", "www.myminifactory.com"}:
+                    object_ref = normalize_mmf_object_ref(item_ref)
+                    source_ref = None
+            if (source_ref is not None and normalize_mmf_source_ref(source_ref) is None) or (
+                object_ref is None and source_ref is None
+            ):
+                await message.channel.send(
+                    "I need one exact Box file/folder name, Box item link, or MyMiniFactory item link.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult("rejected")
+            campaign = self.get_most_recent_campaign(active_only=True)
+            if campaign is None:
+                campaign = self.get_most_recent_campaign()
+            status_message = await message.channel.send(
+                f"Adding **{item_ref}** to child group **{group_name}** and verifying the result…",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            result = await self.mmf_coordinator.submit_item(
+                campaign_id=(campaign["message_id"] if campaign else message.id),
+                parent_group_id=MMF_PARENT_GROUP_ID,
+                group_id=None,
+                group_name=group_name,
+                source_ref=source_ref,
+                object_ref=object_ref,
+                created_by=message.author.id,
+            )
+            if result.status not in {"queued", "already_known"}:
+                await self._arc_update_status(
+                    status_message,
+                    message.channel,
+                    f"The private MMF coordinator is unavailable. **{group_name}** was not changed.",
+                )
+                return ArcToolResult("unavailable")
+            return await self._arc_wait_for_mmf_item(
+                job_id=result.job_id,
+                status_message=status_message,
+                channel=message.channel,
+                group_name=group_name,
+                item_ref=item_ref,
+            )
+
+        if action == "mmf_delete":
+            group_name = plan.group_name or ""
+            status_message = await message.channel.send(
+                f"Backing up only **{group_name}** and its descendants, then verifying the exact child before deletion…",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            result = await self.mmf_coordinator.delete_group(
+                operation_id=message.id,
+                parent_group_id=MMF_PARENT_GROUP_ID,
+                group_name=group_name,
+                created_by=message.author.id,
+            )
+            if result.status == "completed":
+                text = (
+                    f"Done. **{group_name}** was backed up within its own subtree, "
+                    f"deleted, and **{ATLAS_PARENT_NAME}** remains intact."
+                )
+                status = "completed"
+            elif result.code.startswith("backup_created_"):
+                text = (
+                    f"The scoped backup of **{group_name}** is complete and verified. "
+                    "MyMiniFactory rejected or failed the delete, so the child group remains. "
+                    "No other group was changed."
+                )
+                status = "blocked_after_backup"
+            elif result.status == "not_found":
+                text = (
+                    f"I could not find one child group named **{group_name}** beneath "
+                    f"**{ATLAS_PARENT_NAME}**. Nothing was changed."
+                )
+                status = "not_found"
+            elif result.status == "ambiguous":
+                text = (
+                    f"More than one child matched **{group_name}**. I stopped before "
+                    "the backup or deletion."
+                )
+                status = "ambiguous"
+            elif result.status == "auth_required":
+                text = (
+                    "MyMiniFactory needs its private browser sign-in refreshed. "
+                    "No backup or deletion was claimed."
+                )
+                status = "auth_required"
+            elif result.status == "busy":
+                text = "Another MMF change is active. Nothing was deleted; try again shortly."
+                status = "busy"
+            else:
+                text = (
+                    f"I could not verify the private MMF deletion path. **{group_name}** "
+                    "was not claimed as deleted."
+                )
+                status = "unavailable"
+            await self._arc_update_status(status_message, message.channel, text)
+            return ArcToolResult(
+                status,
+                remember_group=(status == "blocked_after_backup"),
+            )
+
+        if action in {"mmf_status", "mmf_retry"}:
+            if action == "mmf_retry":
+                result = await self.mmf_coordinator.retry(
+                    created_by=message.author.id
+                )
+                if result.status != "ok":
+                    text = "The private MMF coordinator is unavailable. Nothing was retried."
+                    status = "unavailable"
+                else:
+                    text = (
+                        f"Queued {result.count} MMF request"
+                        f"{'s' if result.count != 1 else ''} for a safe retry."
+                    )
+                    status = "completed"
+                await message.channel.send(
+                    text,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult(status)
+            campaign = self.get_most_recent_campaign(active_only=True)
+            if campaign is None:
+                campaign = self.get_most_recent_campaign()
+            campaign_id = campaign["message_id"] if campaign else message.id
+            result = await self.mmf_coordinator.status(
+                campaign_id=campaign_id,
+                created_by=message.author.id,
+            )
+            if result.status != "ok":
+                text = "The private MMF coordinator is unavailable."
+                status = "unavailable"
+            else:
+                counts = result.counts or {}
+                queue = (
+                    ", ".join(
+                        f"{name.replace('_', ' ')}: {count}"
+                        for name, count in sorted(counts.items())
+                    )
+                    or "empty"
+                )
+                campaign_name = self._campaign_label(campaign) if campaign else "standalone work"
+                binding = "linked to a child group" if result.group_id else "not linked yet"
+                executor = "ready" if result.executor_configured else "not ready"
+                text = (
+                    f"MMF status for **{campaign_name}**: queue {queue}; {binding}; "
+                    f"private executor {executor}."
+                )
+                status = "completed"
+            await message.channel.send(
+                text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return ArcToolResult(status)
+
+        if action == "campaign_status":
+            proxy = MessageContentProxy(message, "!campaign status")
+            handled = await self.handle_campaign_admin_command(proxy)
+            return ArcToolResult("completed" if handled else "unavailable")
+
+        if action == "campaign_start":
+            source = await self._resolve_campaign_source_message(
+                message,
+                plan.message_ref or "",
+            )
+            if source is None or source.channel.id != self.announcement_channel_id:
+                await message.channel.send(
+                    "I could not verify that giveaway post in Arc's announcement channel. Paste its Discord message link.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult("not_found")
+            campaign = await self.register_announcement_campaign(
+                source,
+                started_by_user_id=message.author.id,
+            )
+            await message.channel.send(
+                f"Campaign **{self._campaign_label(campaign)}** is active. New reactions will receive Bob's DM.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return ArcToolResult("completed")
+
+        if action == "campaign_end":
+            active = [
+                campaign
+                for campaign in self.campaigns.values()
+                if campaign_is_active(campaign)
+            ]
+            if plan.all_campaigns or (plan.campaign_name or "").casefold() in {
+                "all",
+                "all campaigns",
+            }:
+                for campaign in active:
+                    await self._end_campaign(campaign, message.author.id)
+                if active:
+                    await self.persist_campaign_registry()
+                await message.channel.send(
+                    f"Ended {len(active)} active campaign{'s' if len(active) != 1 else ''}.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult("completed")
+            target = (plan.campaign_name or "").casefold()
+            exact = [
+                campaign
+                for campaign in active
+                if self._campaign_label(campaign).casefold() == target
+            ]
+            matches = exact or [
+                campaign
+                for campaign in active
+                if target in self._campaign_label(campaign).casefold()
+            ]
+            if len(matches) != 1:
+                names = ", ".join(f"**{self._campaign_label(item)}**" for item in active)
+                text = (
+                    "I could not find one active campaign with that name."
+                    + (f" Active campaigns: {names}." if names else " There are no active campaigns.")
+                )
+                await message.channel.send(
+                    text,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult("ambiguous" if matches else "not_found")
+            await self._end_campaign(matches[0], message.author.id)
+            await self.persist_campaign_registry()
+            await message.channel.send(
+                f"Campaign **{self._campaign_label(matches[0])}** is ended. New reactions will be ignored.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return ArcToolResult("completed")
+
+        if action == "campaign_publish":
+            proxy = MessageContentProxy(message, f"!campaign link {plan.item_ref}")
+            handled = await self.handle_campaign_admin_command(proxy)
+            return ArcToolResult("completed" if handled else "unavailable")
+
+        await message.channel.send(
+            "That Arc tool action is not available. Nothing was changed.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return ArcToolResult("unavailable")
+
+    async def handle_mmf_admin_command(self, message) -> bool:
+        """Queue Arc-only MMF subgroup work before Bob's general Discord flow."""
+        if self.name != "Bob":
+            return False
+        if getattr(message, "guild", None) is not None and not self.user.mentioned_in(
+            message
+        ):
+            return False
+        command = parse_mmf_command(message.content, bot_user_id=self.user.id)
+        if command is None:
+            return False
+        if message.author.id != MMF_ARC_DISCORD_ID:
+            await message.channel.send(
+                "MMF User Group controls are restricted to Arc.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return True
+
+        async with MMF_COMMAND_LOCK:
+            if message.id in MMF_COMMAND_MESSAGE_IDS:
+                return True
+            if len(MMF_COMMAND_MESSAGE_IDS) >= 1024:
+                MMF_COMMAND_MESSAGE_IDS.clear()
+            MMF_COMMAND_MESSAGE_IDS.add(message.id)
+
+        coordinator = self.mmf_coordinator
+
+        campaign = self._campaign_from_target(message, "", active_only=True)
+        if campaign is None:
+            campaign = self._campaign_from_target(message, "", active_only=False)
+        campaign_id = campaign["message_id"] if campaign else message.id
+        campaign_label = (
+            self._campaign_label(campaign) if campaign else "standalone work"
+        )
+
+        if command.action == "help":
+            await message.channel.send(
+                "Arc-only MMF controls:\n"
+                "• `!mmf group \"Child Group Name\" | \"Box item\"` creates or "
+                "reuses the named child and shares the exact matching item.\n"
+                "• `!mmf setup \"Box folder/file name or item URL\"` uses the "
+                "Box item's name for the child group and "
+                "shares the exact matching MMF object. `new` is an alias.\n"
+                "• `!mmf status` shows the queue and binding; `!mmf retry` retries "
+                "manual/failed work after the underlying issue is fixed.\n"
+                "Reply to a tracked announcement to target it; otherwise Bob uses "
+                "the newest active campaign, then the newest tracked campaign. "
+                f"**{ATLAS_PARENT_NAME}** can never receive items or users directly."
+            )
+            return True
+
+        if command.action == "status":
+            result = await coordinator.status(
+                campaign_id=campaign_id,
+                created_by=message.author.id,
+            )
+            if result.status != "ok":
+                await message.channel.send(
+                    "The Devbox MMF coordinator is unavailable; no MMF change was made."
+                )
+                return True
+            summary = result.counts or {}
+            queue_text = (
+                ", ".join(f"{key}={value}" for key, value in sorted(summary.items()))
+                if summary
+                else "empty"
+            )
+            binding_text = "linked to a child group" if result.group_id else "not linked"
+            executor_text = (
+                "configured" if result.executor_configured else "not configured"
+            )
+            await message.channel.send(
+                f"MMF status for {campaign_label}: queue {queue_text}; {binding_text}; "
+                f"local executor {executor_text}."
+            )
+            return True
+
+        if command.action == "retry":
+            result = await coordinator.retry(created_by=message.author.id)
+            if result.status != "ok":
+                await message.channel.send(
+                    "The Devbox MMF coordinator is unavailable; nothing was retried."
+                )
+                return True
+            count = result.count
+            await message.channel.send(
+                f"Queued {count} MMF job{'s' if count != 1 else ''} for a safe retry."
+            )
+            return True
+
+        if command.action in {"invalid", "bind"}:
+            await message.channel.send(
+                "I need an item proof before I can bind a subgroup. Use `!mmf help` "
+                "for the exact safe forms."
+            )
+            return True
+
+        group_id = None
+        group_name = None
+        source_ref = None
+        object_ref = None
+        if command.action == "group":
+            if "|" not in command.argument:
+                await message.channel.send(
+                    "Give me the child group name, then `|`, then the exact Box item. "
+                    "No MMF change was queued."
+                )
+                return True
+            raw_group_name, raw_source_ref = command.argument.split("|", 1)
+            group_name = normalize_mmf_group_name(raw_group_name)
+            source_ref = normalize_mmf_source_ref(raw_source_ref)
+            if group_name is None or source_ref is None:
+                await message.channel.send(
+                    "I need one valid child group name and one exact Box item. "
+                    "No MMF change was queued."
+                )
+                return True
+            if group_name.casefold() in {
+                "atlas coin network",
+                "giveaway atlas coin network",
+                "main group",
+                "group of groups",
+            }:
+                await message.channel.send(
+                    f"Blocked: **{ATLAS_PARENT_NAME}** is the parent group of groups. "
+                    "Give me a child group name."
+                )
+                return True
+        elif command.action in {"new", "setup"}:
+            source_ref = normalize_mmf_source_ref(command.argument)
+            if source_ref is None:
+                await message.channel.send(
+                    "Include one exact Box folder/file name or Box item URL. No MMF "
+                    "change was queued."
+                )
+                return True
+        elif command.action == "existing":
+            parsed = parse_mmf_source_setup_argument(command.argument)
+            if parsed is None:
+                await message.channel.send(
+                    "Use `!mmf group \"Child Group Name\" | \"Box item\"`. "
+                    "No MMF change was queued."
+                )
+                return True
+            group, source_ref = parsed
+            group_id = group.group_id
+        elif command.action == "share":
+            parsed = parse_mmf_setup_argument(command.argument)
+            if parsed is None:
+                await message.channel.send(
+                    "Use the child group's human name with `!mmf group`, or tell "
+                    "Bob the child name and item in plain language. No MMF change "
+                    "was queued."
+                )
+                return True
+            group, object_ref = parsed
+            group_id = group.group_id
+        else:
+            await message.channel.send("Use `!mmf help`; no MMF change was queued.")
+            return True
+
+        if group_id == MMF_PARENT_GROUP_ID:
+            await message.channel.send(
+                f"Blocked: **{ATLAS_PARENT_NAME}** is the parent group of groups and "
+                "can never be a direct item or user target. No MMF change was queued."
+            )
+            return True
+        result = await coordinator.submit_item(
+            campaign_id=campaign_id,
+            parent_group_id=MMF_PARENT_GROUP_ID,
+            group_id=group_id,
+            group_name=group_name,
+            object_ref=object_ref,
+            source_ref=source_ref,
+            created_by=message.author.id,
+        )
+        if result.status == "unavailable":
+            await message.channel.send(
+                "The Devbox MMF coordinator is unavailable; no MMF change was queued."
+            )
+            return True
+        state = "queued" if result.status == "queued" else "already queued/completed"
+        await message.channel.send(
+            f"The MMF request is {state} for {campaign_label}. Bob will validate "
+            f"the child link before any change and will never target "
+            f"**{ATLAS_PARENT_NAME}** directly."
+        )
+        return True
+
+    async def handle_campaign_admin_command(self, message) -> bool:
+        """Manage campaign lifecycle and immediate file delivery through Bob."""
+        if self.name != "Bob":
+            return False
+
+        command = parse_campaign_command(
+            message.content,
+            bot_user_id=self.user.id,
+        )
+        if command is None:
+            return False
+
+        if message.author.id not in CAMPAIGN_OPERATOR_IDS:
+            await message.channel.send(
+                f"{message.author.mention} campaign controls are limited to "
+                "the two configured operators."
+            )
+            return True
+
+        async with CAMPAIGN_COMMAND_LOCK:
+            if message.id in CAMPAIGN_COMMAND_MESSAGE_IDS:
+                return True
+            if len(CAMPAIGN_COMMAND_MESSAGE_IDS) >= 1024:
+                CAMPAIGN_COMMAND_MESSAGE_IDS.clear()
+            CAMPAIGN_COMMAND_MESSAGE_IDS.add(message.id)
+
+        if command.action == "help":
+            await message.channel.send(
+                "Campaign controls:\n"
+                "• Reply to an announcement with `!campaign start`, or tag Bob "
+                "in the original announcement to start automatically.\n"
+                "• `!campaign status` lists active campaigns.\n"
+                "• `!campaign link \"Box item URL or exact folder/file name\"` "
+                "copies the source into the Atlas Real Time Link Shuttle and "
+                "returns an immediate-download link. Folders become one ZIP; "
+                "`file` and `publish` are aliases. If a campaign is active, "
+                "Bob also attaches the link to it.\n"
+                "• `!campaign files` lists that campaign's attached links.\n"
+                "• `!campaign end` (alias: `stop`) ends the newest active "
+                "campaign; reply to one or provide its message link to target "
+                "it; `!campaign end all` ends every active campaign.\n"
+                "• `!campaign csv` exports the newest campaign.\n"
+                "Ending stops new reaction DMs but keeps already-shared links "
+                "available and still accepts replies from people Bob already contacted."
+            )
+            return True
+
+        if command.action == "status":
+            active_campaigns = sorted(
+                (
+                    campaign
+                    for campaign in self.campaigns.values()
+                    if campaign_is_active(campaign)
+                ),
+                key=lambda campaign: campaign.get("created_at") or "",
+                reverse=True,
+            )
+            if not active_campaigns:
+                await message.channel.send(
+                    f"{message.author.mention} there are no active campaigns."
+                )
+                return True
+            lines = [
+                f"{message.author.mention} active campaigns: {len(active_campaigns)}"
+            ]
+            for campaign in active_campaigns[:10]:
+                links = len(campaign.get("download_links", []))
+                lines.append(
+                    f"• {self._campaign_label(campaign)} — {links} direct "
+                    f"link{'s' if links != 1 else ''}"
+                )
+            if len(active_campaigns) > 10:
+                lines.append(f"• …and {len(active_campaigns) - 10} more")
+            await message.channel.send("\n".join(lines))
+            return True
+
+        if command.action == "start":
+            source_message = await self._resolve_campaign_source_message(
+                message,
+                command.argument,
+            )
+            if (
+                source_message is None
+                or source_message.channel.id != self.announcement_channel_id
+            ):
+                await message.channel.send(
+                    f"{message.author.mention} reply to an announcement with "
+                    "`!campaign start`, or include that announcement's Discord "
+                    "message link."
+                )
+                return True
+            campaign = await self.register_announcement_campaign(
+                source_message,
+                started_by_user_id=message.author.id,
+            )
+            await message.channel.send(
+                f"{message.author.mention} campaign started: "
+                f"{self._campaign_label(campaign)}. New reactions will receive Bob's DM."
+            )
+            return True
+
+        if command.action == "end":
+            if command.argument.lower() == "all":
+                active_campaigns = [
+                    campaign
+                    for campaign in self.campaigns.values()
+                    if campaign_is_active(campaign)
+                ]
+                for campaign in active_campaigns:
+                    await self._end_campaign(campaign, message.author.id)
+                if active_campaigns:
+                    await self.persist_campaign_registry()
+                await message.channel.send(
+                    f"{message.author.mention} ended {len(active_campaigns)} "
+                    f"active campaign{'s' if len(active_campaigns) != 1 else ''}."
+                )
+                return True
+
+            campaign = self._campaign_from_target(
+                message,
+                command.argument,
+                active_only=True,
+            )
+            if campaign is None:
+                await message.channel.send(
+                    f"{message.author.mention} I couldn't find an active campaign "
+                    "with that name or post. Use `!campaign status` to check names."
+                )
+                return True
+            await self._end_campaign(campaign, message.author.id)
+            await self.persist_campaign_registry()
+            await message.channel.send(
+                f"{message.author.mention} campaign ended: "
+                f"{self._campaign_label(campaign)}. New reactions will be ignored."
+            )
+            return True
+
+        if command.action == "file":
+            if not command.argument:
+                await message.channel.send(
+                    f"{message.author.mention} include a Box item URL or an exact "
+                    "folder/file name, for example `!campaign link \"Garden Drop\"`."
+                )
+                return True
+            campaign = self.get_most_recent_campaign(active_only=True)
+
+            status_message = await message.channel.send(
+                f"{message.author.mention} copying that source into the secure "
+                "shuttle and preparing its direct link…"
+            )
+            result = await CAMPAIGN_DOWNLOAD_PUBLISHER.publish(
+                command.argument,
+                campaign_id=(campaign["message_id"] if campaign else message.id),
+                created_by=message.author.id,
+            )
+            if result.status != "published":
+                issue_mentions = message.author.mention
+                arc_mention = GAME_SERVER_CONTROLLER.alert_mention()
+                if arc_mention and arc_mention != message.author.mention:
+                    issue_mentions = f"{issue_mentions} {arc_mention}"
+                rejection_messages = {
+                    "box_link_needs_item_url": (
+                        "that looks like a Box share link without an item ID. Open "
+                        "the file/folder in Box and paste the browser URL ending in "
+                        "`/file/<number>` or `/folder/<number>`."
+                    ),
+                    "source_ambiguous": (
+                        "I found more than one exact match. Paste the Box item URL "
+                        "so I can choose safely."
+                    ),
+                    "source_not_found": "I could not find that exact Box/drop item.",
+                    "source_empty": "that folder is empty, so there is nothing to link.",
+                    "source_too_large": "that package exceeds the safe shuttle limit.",
+                }
+                detail = rejection_messages.get(
+                    result.reason,
+                    "the copy-only origin rejected that source.",
+                )
+                response = (
+                    f"{issue_mentions} {detail} I did not publish a link."
+                    if result.status == "rejected"
+                    else f"{issue_mentions} the private file origin is unavailable. "
+                    "I did not publish a link."
+                )
+                try:
+                    await status_message.edit(content=response)
+                except discord.HTTPException:
+                    await message.channel.send(response)
+                return True
+
+            link = {
+                "filename": result.filename,
+                "url": result.url,
+                "size": result.size,
+                "published_at": datetime.now(timezone.utc).isoformat(),
+                "published_by": message.author.id,
+            }
+            if campaign is not None:
+                append_download_link(campaign, link)
+                await self.persist_campaign_registry()
+            package_note = (
+                "folder copied as a ZIP"
+                if result.package_kind == "folder_zip"
+                else "file copied"
+            )
+            campaign_note = (
+                f" and attached it to {self._campaign_label(campaign)}"
+                if campaign is not None
+                else ""
+            )
+            response = (
+                f"{message.author.mention} {package_note} into the shuttle as "
+                f"{result.filename} ({human_size(result.size)}){campaign_note}. "
+                "The source is unchanged.\n"
+                f"{result.url}"
+            )
+            try:
+                await status_message.edit(content=response)
+            except discord.HTTPException:
+                await message.channel.send(response)
+            return True
+
+        if command.action == "files":
+            campaign = self.get_most_recent_campaign(active_only=True)
+            if campaign is None:
+                campaign = self.get_most_recent_campaign()
+            if campaign is None:
+                await message.channel.send("I don't have any tracked campaigns yet.")
+                return True
+            links = campaign.get("download_links", [])
+            if not links:
+                await message.channel.send(
+                    f"{message.author.mention} {self._campaign_label(campaign)} "
+                    "doesn't have any direct-download links yet."
+                )
+                return True
+            lines = [
+                f"{message.author.mention} files for {self._campaign_label(campaign)}:"
+            ]
+            for link in links:
+                lines.append(
+                    f"• {link['filename']} ({human_size(link['size'])})\n{link['url']}"
+                )
+            await message.channel.send("\n".join(lines))
+            return True
+
+        if command.action == "csv":
+            campaign = self.get_most_recent_campaign()
+            if not campaign:
+                await message.channel.send("I don't have any tracked announcements yet.")
+                return True
+            await self.send_campaign_csv_to_user(message, campaign)
+            return True
+
+        return False
+
+    async def handle_game_server_command(self, message) -> bool:
+        """Let the configured operator safely check or start the game server."""
+        normalized = parse_game_server_command(
+            message.content,
+            bot_user_id=self.user.id,
+        )
+        if normalized is None:
+            return False
+        if normalized in {"!reboot", "!deny"} and self.name != "Bob":
+            return False
+
+        if not GAME_SERVER_CONTROLLER.is_authorized(message.author.id):
+            await message.channel.send(
+                f"{message.author.mention} that command is limited to the "
+                "game-server operator."
+            )
+            return True
+
+        async with GAME_SERVER_COMMAND_LOCK:
+            if message.id in GAME_SERVER_COMMAND_MESSAGE_IDS:
+                return True
+            if len(GAME_SERVER_COMMAND_MESSAGE_IDS) >= 1024:
+                GAME_SERVER_COMMAND_MESSAGE_IDS.clear()
+            GAME_SERVER_COMMAND_MESSAGE_IDS.add(message.id)
+
+        if normalized == "!reboot":
+            status_text = (
+                f"{message.author.mention} saving and restarting Palworld cleanly…"
+            )
+        elif normalized == "!deny":
+            status_text = (
+                f"{message.author.mention} checking the active stability countdown…"
+            )
+        else:
+            status_text = (
+                f"{message.author.mention} checking the game server and "
+                "project-safety gates…"
+            )
+        status_message = await message.channel.send(status_text)
+        if normalized == "!reboot":
+            result = await GAME_SERVER_CONTROLLER.reboot()
+        elif normalized == "!deny":
+            result = await GAME_SERVER_CONTROLLER.deny_stability_reboot()
+        else:
+            result = await GAME_SERVER_CONTROLLER.ensure_ready()
+        response_text = discord_response(
+            result,
+            message.author.mention,
+            GAME_SERVER_CONTROLLER.alert_mention(),
+        )
+        try:
+            await status_message.edit(content=response_text)
+        except discord.HTTPException:
+            await message.channel.send(response_text)
+        return True
+
+    async def handle_research_run_command(self, message) -> bool:
+        """Let the owner inspect or request safe recovery of the active run."""
+        if self.name != "Bob":
+            return False
+
+        raw_content = (message.content or "").strip()
+        for pattern in (f"<@{self.user.id}>", f"<@!{self.user.id}>"):
+            raw_content = raw_content.replace(pattern, " ")
+        normalized = re.sub(r"\s+", " ", raw_content).strip().lower()
+        aliases = {
+            "!research": "status",
+            "!research status": "status",
+            "!replication": "status",
+            "!replication status": "status",
+            "!research restart": "restart",
+            "!replication restart": "restart",
+        }
+        if normalized in {"!research help", "!replication help"}:
+            await message.channel.send(
+                f"{message.author.mention} use `!research` for status or "
+                "`!research restart` to request a fail-safe Codex incident review."
+            )
+            return True
+        action = aliases.get(normalized)
+        if action is None:
+            return False
+
+        if not RESEARCH_RUN_CONTROLLER.is_authorized(message.author.id):
+            await message.channel.send(
+                f"{message.author.mention} that command is limited to the "
+                "research-run owner."
+            )
+            return True
+
+        async with RESEARCH_RUN_COMMAND_LOCK:
+            if message.id in RESEARCH_RUN_COMMAND_MESSAGE_IDS:
+                return True
+            if len(RESEARCH_RUN_COMMAND_MESSAGE_IDS) >= 1024:
+                RESEARCH_RUN_COMMAND_MESSAGE_IDS.clear()
+            RESEARCH_RUN_COMMAND_MESSAGE_IDS.add(message.id)
+
+            verb = "checking the guarded replication" if action == "status" else (
+                "queuing a fail-safe Codex incident review"
+            )
+            status_message = await message.channel.send(
+                f"{message.author.mention} {verb}…"
+            )
+            result = await RESEARCH_RUN_CONTROLLER.execute(action)
+
+        response_text = research_discord_response(result, message.author.mention)
+        try:
+            await status_message.edit(content=response_text)
+        except discord.HTTPException:
+            await message.channel.send(response_text)
+        return True
+
+    async def handle_context_command(self, message) -> bool:
+        """Allow admin users to reset active prompt context without deleting stored history."""
+        if message.author.id not in self.allowed_users:
+            return False
+
+        raw_content = (message.content or "").strip()
+        for pattern in (f"<@{self.user.id}>", f"<@!{self.user.id}>"):
+            raw_content = raw_content.replace(pattern, " ")
+        normalized = re.sub(r"\s+", " ", raw_content).strip()
+        lowered = normalized.lower()
+        if not (
+            lowered.startswith("!context")
+            or lowered.startswith("!ctx")
+            or lowered.startswith("!constext")
+        ):
+            return False
+
+        parts = normalized.split()
+        action = self._normalize_context_action(parts[1] if len(parts) > 1 else "status")
+        channel_id = message.channel.id
+        context_key = self._context_storage_key(channel_id)
+        db = get_message_db()
+        scope_label = self._context_scope_label(message.channel)
+
+        if action == "reset":
+            self.clear_runtime_context(channel_id)
+            reset_notice = await message.channel.send(
+                f"{message.author.mention} active context for {scope_label} has been reset. "
+                "Future replies will ignore everything up to and including this confirmation. "
+                "Archived DB history is preserved."
+            )
+            marker = db.set_context_marker(
+                context_key,
+                message,
+                cutoff_message=reset_notice,
+                updated_by_user_id=message.author.id,
+                updated_by_username=message.author.name,
+                scope_channel_id=channel_id,
+                bot_name=self.name,
+                mode="cutoff",
+            )
+            logger.info(
+                "%s reset active context for channel %s at message %s by user %s",
+                self.name,
+                channel_id,
+                marker["cutoff_message_id"],
+                message.author.id,
+            )
+            return True
+
+        if action == "constrain":
+            self.clear_runtime_context(channel_id)
+            constrain_notice = await message.channel.send(
+                f"{message.author.mention} constrained context is armed for {scope_label}. "
+                "React with ⬆️ on the oldest message to pin and ⬇️ on the newest message to pin. "
+                "Messages between those markers become forced context, and new messages after this confirmation "
+                "will be appended until `!context release`, `!context clear`, `!context reset`, or a new `!context constrain`."
+            )
+            marker = db.set_context_marker(
+                context_key,
+                message,
+                cutoff_message=constrain_notice,
+                updated_by_user_id=message.author.id,
+                updated_by_username=message.author.name,
+                scope_channel_id=channel_id,
+                bot_name=self.name,
+                mode="constrained",
+                forced_start_message_id=None,
+                forced_end_message_id=None,
+            )
+            logger.info(
+                "%s armed constrained context for channel %s cutoff=%s by user %s",
+                self.name,
+                channel_id,
+                marker["cutoff_message_id"],
+                message.author.id,
+            )
+            await self._backfill_constrained_markers_from_reactions(
+                message.channel,
+                marker=marker,
+            )
+            return True
+
+        if action in {"clear", "release"}:
+            current_marker = db.get_context_marker(context_key)
+            removed = db.clear_context_marker(context_key)
+            self.clear_runtime_context(channel_id)
+            if action == "release" and current_marker and (current_marker.get("mode") or "").lower() != "constrained":
+                await message.channel.send(
+                    f"{message.author.mention} no constrained context is active for {scope_label}."
+                )
+                return True
+
+            if removed:
+                await message.channel.send(
+                    f"{message.author.mention} cleared the active context controls for {scope_label}. "
+                    "Future replies can use recent history again. Archived DB history is unchanged."
+                )
+            else:
+                await message.channel.send(
+                    f"{message.author.mention} there were no active context controls set for {scope_label}."
+                )
+            logger.info(
+                "%s cleared active context controls for channel %s removed=%s by user %s",
+                self.name,
+                channel_id,
+                removed,
+                message.author.id,
+            )
+            return True
+
+        if action == "status":
+            marker = db.get_context_marker(context_key)
+            stored_count = db.count_messages(channel_id)
+            if marker:
+                mode = (marker.get("mode") or "cutoff").lower()
+                if mode == "constrained":
+                    append_after_line = self._format_context_marker_status(
+                        message.channel,
+                        label="append-after marker",
+                        emoji="🧷",
+                        message_id=marker["cutoff_message_id"],
+                    )
+                    start_line = self._format_context_marker_status(
+                        message.channel,
+                        label="start marker",
+                        emoji="⬆️",
+                        message_id=marker.get("forced_start_message_id"),
+                    )
+                    end_line = self._format_context_marker_status(
+                        message.channel,
+                        label="end marker",
+                        emoji="⬇️",
+                        message_id=marker.get("forced_end_message_id"),
+                    )
+                    await message.channel.send(
+                        f"{message.author.mention} constrained context is active for {scope_label}. "
+                        f"Archived messages stored locally: `{stored_count}`.\n"
+                        f"{append_after_line}\n"
+                        f"{start_line}\n"
+                        f"{end_line}"
+                    )
+                else:
+                    await message.channel.send(
+                        f"{message.author.mention} active context for {scope_label} is currently gated after "
+                        f"message `{marker['cutoff_message_id']}` set by `{marker['updated_by_username']}` at "
+                        f"`{marker['updated_at']}`. Archived messages stored locally: `{stored_count}`."
+                    )
+            else:
+                await message.channel.send(
+                    f"{message.author.mention} no active-context marker is set for {scope_label}. "
+                    f"Archived messages stored locally: `{stored_count}`."
+                )
+            return True
+
+        await message.channel.send(
+            f"{message.author.mention} usage: `!context reset`, `!context constrain`, `!context release`, `!context clear`, or `!context status`."
+        )
+        return True
+
+    def _extract_rich_response_parts(self, response) -> tuple[str | None, str | None]:
+        """Extract thinking/text blocks from structured model responses."""
+        if not (hasattr(response, "content") and isinstance(response.content, list)):
+            return None, None
+
+        response_parts = []
+        thinking_parts = []
+
+        for block in response.content:
+            block_type = getattr(block, "type", None)
+            if block_type:
+                logger.info("%s response block type: %s", self.name, block_type)
+            if block_type == "thinking":
+                thinking = getattr(block, "thinking", None)
+                if thinking:
+                    thinking_parts.append(thinking)
+            elif block_type == "text":
+                text = getattr(block, "text", None)
+                if text:
+                    response_parts.append(text)
+
+        cleaned_parts = []
+        for part in response_parts:
+            inline_thinks = re.findall(r"<thinking>(.*?)</thinking>", part, re.DOTALL)
+            thinking_parts.extend(item.strip() for item in inline_thinks if item.strip())
+            cleaned = re.sub(r"<thinking>.*?</thinking>\s*", "", part, flags=re.DOTALL).strip()
+            if cleaned:
+                cleaned_parts.append(cleaned)
+
+        thinking_text = "\n".join(part for part in thinking_parts if part).strip() or None
+        response_text = "\n".join(cleaned_parts).strip() or None
+        return thinking_text, response_text
+
+    async def _send_thinking_text(self, message, thinking_text: str | None) -> None:
+        """Send structured thinking text while preserving the existing Claude behavior."""
+        if not thinking_text:
+            return
+
+        italicized = "\n".join(
+            f"*{line}*" if line.strip() else ""
+            for line in thinking_text.split("\n")
+        )
+        if italicized.strip():
+            await self.send_chunked_message(message.channel, italicized)
+
+    async def _send_response_file_payload(self, channel, file_info: dict[str, Any], file_index: int) -> None:
+        """Send an in-memory file payload returned by a bot response."""
+        file_data = file_info.get("data")
+        if isinstance(file_data, str):
+            try:
+                file_data = base64.b64decode(file_data)
+            except Exception:
+                file_data = file_data.encode("utf-8")
+        if not isinstance(file_data, (bytes, bytearray)):
+            logger.warning("Invalid file data for response attachment %s", file_index)
+            return
+
+        filename = file_info.get("filename") or f"attachment_{file_index}"
+        file_obj = io.BytesIO(file_data)
+        file_obj.seek(0)
+        discord_file = discord.File(fp=file_obj, filename=filename)
+        description = file_info.get("description")
+        if description:
+            await channel.send(description)
+        await channel.send(file=discord_file)
+
+    async def _send_local_path_attachment(
+        self,
+        channel,
+        file_path: str,
+        *,
+        failure_text: str,
+        log_label: str,
+    ) -> bool:
+        """Send a local file path to Discord and clean it up after delivery."""
+        try:
+            with open(file_path, "rb") as file_handle:
+                discord_file = discord.File(file_handle)
+                await channel.send(file=discord_file)
+                logger.info("Sent %s from file: %s", log_label, file_path)
+
+            try:
+                os.remove(file_path)
+                logger.info("Deleted temporary %s file: %s", log_label, file_path)
+            except Exception as cleanup_error:
+                logger.warning("Failed to clean up %s file: %s", log_label, cleanup_error)
+            return True
+        except Exception as exc:
+            logger.error("Error sending %s file: %s", log_label, exc)
+            await channel.send(failure_text)
+            return False
+
+    async def _send_dict_response(self, message, response: dict[str, Any]) -> None:
+        """Send a dict-style bot response including text and file attachments."""
+        content_str = self.format_outgoing_text(response.get("content"), message)
+        if content_str:
+            await self.send_chunked_message(message.channel, content_str)
+
+        if response.get("files"):
+            for file_index, file_info in enumerate(response["files"], start=1):
+                try:
+                    await self._send_response_file_payload(message.channel, file_info, file_index)
+                except Exception as file_error:
+                    logger.error("Failed to send response file %s: %s", file_index, file_error)
+
+        if response.get("image_url"):
+            await message.channel.send(response["image_url"])
+
+        if response.get("image_path"):
+            await self._send_local_path_attachment(
+                message.channel,
+                response["image_path"],
+                failure_text="Sorry, I couldn't send the generated image.",
+                log_label="image",
+            )
+
+    async def send_response_payload(self, message, response) -> None:
+        """Render any supported bot response shape through one code path."""
+        thinking_text, response_text = self._extract_rich_response_parts(response)
+        if thinking_text or response_text:
+            await self._send_thinking_text(message, thinking_text)
+            formatted_text = self.format_outgoing_text(response_text, message)
+            if formatted_text:
+                await self.send_chunked_message(message.channel, formatted_text)
+            return
+
+        if isinstance(response, tuple):
+            thinking_text, response_text = response
+            thinking_file = None
+            if thinking_text:
+                thinking_file = await self.save_thinking_process(thinking_text, message.id)
+            formatted_text = self.format_outgoing_text(response_text, message)
+            if formatted_text:
+                await self.send_chunked_response(message.channel, formatted_text, thinking_file)
+            return
+
+        if isinstance(response, dict):
+            await self._send_dict_response(message, response)
+            return
+
+        if response:
+            if isinstance(response, list):
+                response = response[0]
+            formatted_text = self.format_outgoing_text(response, message)
+            if formatted_text:
+                await self.send_chunked_message(message.channel, formatted_text)
 
     async def process_llm_response_task(self, message, response_args):
         """Process LLM response in a non-blocking task."""
@@ -1118,102 +3347,8 @@ class MultiBot(discord.Client):
             if response is None:
                 logger.info("Response handling aborted for %s after retries", self.name)
                 return
-            
-            # Process response based on type
-            if isinstance(response, tuple):  # Thinking bot response
-                thinking_text, response_text = response
-                thinking_file = None
-                if thinking_text:
-                    thinking_file = await self.save_thinking_process(thinking_text, message.id)
-                if response_text:
-                    mention_prefix = f"{message.author.mention} "
-                    response_text = mention_prefix + self.replace_user_mentions(response_text, message)
-                    await self.send_chunked_response(message.channel, response_text, thinking_file)
-            elif isinstance(response, dict):  # Bot response with potential image
-                if response.get("content"):
-                    mention_prefix = f"{message.author.mention} "
-                    content_str = self.replace_user_mentions(response["content"], message)
-                    content_str = mention_prefix + content_str
-                    await self.send_chunked_message(message.channel, content_str)
 
-                # Handle arbitrary file payloads (e.g., George image generations)
-                if response.get("files"):
-                    for file_index, file_info in enumerate(response["files"], start=1):
-                        try:
-                            file_data = file_info.get("data")
-                            if isinstance(file_data, str):
-                                try:
-                                    file_data = base64.b64decode(file_data)
-                                except Exception:
-                                    file_data = file_data.encode("utf-8")
-                            if not isinstance(file_data, (bytes, bytearray)):
-                                logger.warning("Invalid file data for response attachment %s", file_index)
-                                continue
-
-                            filename = file_info.get("filename") or f"attachment_{file_index}"
-                            file_obj = io.BytesIO(file_data)
-                            file_obj.seek(0)
-                            discord_file = discord.File(fp=file_obj, filename=filename)
-                            description = file_info.get("description")
-                            if description:
-                                await message.channel.send(description)
-                            await message.channel.send(file=discord_file)
-                        except Exception as file_error:
-                            logger.error("Failed to send response file %s: %s", file_index, file_error)
-                
-                # Handle image from URL
-                if response.get("image_url"):
-                    await message.channel.send(response["image_url"])
-                
-                # Handle image from local file path (new Bob method)
-                if response.get("image_path"):
-                    try:
-                        with open(response["image_path"], 'rb') as img_file:
-                            image_file = discord.File(img_file)
-                            await message.channel.send(file=image_file)
-                            logger.info(f"Sent image from file: {response['image_path']}")
-                        
-                        # Clean up the image file after sending
-                        try:
-                            os.remove(response["image_path"])
-                            logger.info(f"Deleted temporary image file: {response['image_path']}")
-                        except Exception as cleanup_error:
-                            logger.warning(f"Failed to clean up image file: {cleanup_error}")
-                    except Exception as e:
-                        logger.error(f"Error sending image file: {e}")
-                        await message.channel.send("Sorry, I couldn't send the generated image.")
-                
-                # Handle video from local file path
-                if response.get("video_path"):
-                    try:
-                        with open(response["video_path"], 'rb') as video_file_handle:
-                            video_file = discord.File(video_file_handle)
-                            await message.channel.send(file=video_file)
-                            logger.info(f"Sent video from file: {response['video_path']}")
-
-                        try:
-                            os.remove(response["video_path"])
-                            logger.info(f"Deleted temporary video file: {response['video_path']}")
-                        except Exception as cleanup_error:
-                            logger.warning(f"Failed to clean up video file: {cleanup_error}")
-                    except Exception as e:
-                        logger.error(f"Error sending video file: {e}")
-                        await message.channel.send("Sorry, I couldn't send the generated video.")
-            elif response:  # Standard text response
-                # Convert string literal newlines to actual newlines
-                if isinstance(response, list):
-                    response_text = response[0]
-                else:
-                    response_text = str(response)
-
-                # explicitly convert string literal newlines to actual newlines
-                response_text = response_text.replace('\\n', '\n')
-
-                mention_prefix = f"{message.author.mention} "
-                response_text = mention_prefix + self.replace_user_mentions(response_text, message)
-
-                # split into chunks on actual newlines
-                await self.send_chunked_message(message.channel, response_text)
+            await self.send_response_payload(message, response)
             
             logger.info(f"Completed LLM response task for {self.name} in channel {message.channel.id}")
             
@@ -1371,6 +3506,285 @@ class MultiBot(discord.Client):
         except Exception as e:
             logger.error(f"Error in handle_image_dm_reaction: {e}", exc_info=True)
 
+    async def handle_bob_image_followup_reaction(self, payload: discord.RawReactionActionEvent):
+        """Track 👍 reactions on Bob image posts for one-shot follow-up edits."""
+        if self.name != "Bob":
+            return
+
+        if str(payload.emoji) != BOB_IMAGE_FOLLOWUP_EMOJI:
+            return
+
+        if self.user and payload.user_id == self.user.id:
+            return
+
+        channel = self.get_channel(payload.channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(payload.channel_id)
+            except Exception as exc:
+                logger.warning(
+                    "Bob could not fetch channel %s for follow-up image reaction: %s",
+                    payload.channel_id,
+                    exc,
+                )
+                return
+
+        try:
+            message = await channel.fetch_message(payload.message_id)
+        except Exception as exc:
+            logger.warning(
+                "Bob could not fetch message %s for follow-up image reaction: %s",
+                payload.message_id,
+                exc,
+            )
+            return
+
+        if not self.user or message.author.id != self.user.id:
+            return
+
+        image_attachment = next(
+            (attachment for attachment in message.attachments if self._attachment_is_image(attachment)),
+            None,
+        )
+        if image_attachment is None:
+            return
+
+        selection_key = (payload.channel_id, payload.user_id)
+        self.bob_followup_images[selection_key] = {
+            "channel_id": payload.channel_id,
+            "user_id": payload.user_id,
+            "message_id": payload.message_id,
+            "emoji": str(payload.emoji),
+            "url": image_attachment.url,
+            "filename": image_attachment.filename,
+            "selected_at": datetime.now(timezone.utc).isoformat(),
+        }
+        logger.info(
+            "Bob queued image %s from message %s for user %s in channel %s via %s reaction",
+            image_attachment.filename,
+            payload.message_id,
+            payload.user_id,
+            payload.channel_id,
+            payload.emoji,
+        )
+
+    def get_bob_followup_image(self, channel_id: int, user_id: int) -> dict[str, Any] | None:
+        """Return the currently selected Bob follow-up image for a user/channel pair."""
+        if self.name != "Bob":
+            return None
+        image_info = self.bob_followup_images.get((channel_id, user_id))
+        return dict(image_info) if image_info else None
+
+    def get_recent_bob_image_for_followup(self, recent_images: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Return the most recent Bob-authored image from the recent image catalog."""
+        if self.name != "Bob":
+            return None
+
+        bot_names = {self.name.lower()}
+        if self.user:
+            if getattr(self.user, "name", None):
+                bot_names.add(self.user.name.lower())
+            if getattr(self.user, "display_name", None):
+                bot_names.add(self.user.display_name.lower())
+            if getattr(self.user, "global_name", None):
+                bot_names.add(self.user.global_name.lower())
+
+        for image in recent_images or []:
+            uploader = str(image.get("uploaded_by") or "").strip().lower()
+            if uploader in bot_names or uploader.startswith("bob"):
+                return dict(image)
+        return None
+
+    async def get_referenced_bob_image_for_followup(
+        self,
+        message: discord.Message,
+    ) -> dict[str, Any] | None:
+        """Return an image from the Bob-authored message this message replies to, if any."""
+        if self.name != "Bob" or not message.reference or not message.reference.message_id:
+            return None
+
+        referenced_message = message.reference.resolved
+        if not isinstance(referenced_message, discord.Message):
+            try:
+                referenced_message = await message.channel.fetch_message(message.reference.message_id)
+            except Exception as exc:
+                logger.debug(
+                    "Bob could not fetch referenced message %s in channel %s: %s",
+                    message.reference.message_id,
+                    message.channel.id,
+                    exc,
+                )
+                return None
+
+        bot_user_id = getattr(self.user, "id", None)
+        if bot_user_id and referenced_message.author.id != bot_user_id:
+            return None
+
+        for attachment in referenced_message.attachments:
+            candidate_name = attachment.filename or attachment.url.split("/")[-1].split("?")[0]
+            if candidate_name and self.is_supported_image(candidate_name):
+                return {
+                    "image_id": attachment.id,
+                    "url": attachment.url,
+                    "filename": attachment.filename or candidate_name,
+                    "message_id": referenced_message.id,
+                    "uploaded_by": referenced_message.author.display_name,
+                    "message_content": referenced_message.content or "",
+                }
+
+        for embed in referenced_message.embeds:
+            image_url = getattr(getattr(embed, "image", None), "url", None)
+            if not image_url:
+                image_url = getattr(getattr(embed, "thumbnail", None), "url", None)
+            if not image_url:
+                continue
+
+            candidate_name = image_url.split("/")[-1].split("?")[0]
+            if candidate_name and self.is_supported_image(candidate_name):
+                return {
+                    "image_id": f"embed_{referenced_message.id}",
+                    "url": image_url,
+                    "filename": candidate_name,
+                    "message_id": referenced_message.id,
+                    "uploaded_by": referenced_message.author.display_name,
+                    "message_content": referenced_message.content or "",
+                }
+
+        return None
+
+    async def clear_bob_followup_image(
+        self,
+        image_info: dict[str, Any] | None,
+        *,
+        remove_reaction: bool = False,
+    ) -> None:
+        """Clear a queued Bob follow-up image and optionally remove the 👍 reaction."""
+        if self.name != "Bob" or not image_info:
+            return
+
+        selection_key = (image_info.get("channel_id"), image_info.get("user_id"))
+        current_image = self.bob_followup_images.get(selection_key)
+        if current_image and current_image.get("message_id") == image_info.get("message_id"):
+            self.bob_followup_images.pop(selection_key, None)
+
+        if not remove_reaction:
+            return
+
+        channel_id = image_info.get("channel_id")
+        message_id = image_info.get("message_id")
+        user_id = image_info.get("user_id")
+        emoji = image_info.get("emoji", BOB_IMAGE_FOLLOWUP_EMOJI)
+        if not channel_id or not message_id or not user_id:
+            return
+
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(channel_id)
+            except Exception as exc:
+                logger.warning(
+                    "Bob could not refetch channel %s while clearing follow-up image: %s",
+                    channel_id,
+                    exc,
+                )
+                return
+
+        if isinstance(channel, discord.DMChannel):
+            logger.debug(
+                "Bob consumed follow-up image in DM channel %s; skipping reaction removal.",
+                channel_id,
+            )
+            return
+
+        try:
+            message = await channel.fetch_message(message_id)
+            user = self.get_user(user_id) or await self.fetch_user(user_id)
+            await message.remove_reaction(emoji, user)
+            logger.info(
+                "Bob removed consumed %s reaction from message %s for user %s",
+                emoji,
+                message_id,
+                user_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Bob could not remove consumed follow-up reaction from message %s: %s",
+                message_id,
+                exc,
+            )
+
+    def handle_bob_image_followup_reaction_remove(self, payload: discord.RawReactionActionEvent) -> None:
+        """Clear queued Bob follow-up images when the user removes their 👍 reaction."""
+        if self.name != "Bob":
+            return
+
+        if str(payload.emoji) != BOB_IMAGE_FOLLOWUP_EMOJI:
+            return
+
+        selection_key = (payload.channel_id, payload.user_id)
+        image_info = self.bob_followup_images.get(selection_key)
+        if image_info and image_info.get("message_id") == payload.message_id:
+            self.bob_followup_images.pop(selection_key, None)
+            logger.info(
+                "Bob cleared queued follow-up image for user %s in channel %s after reaction removal",
+                payload.user_id,
+                payload.channel_id,
+            )
+
+    async def handle_context_reaction(self, payload, *, removed: bool = False):
+        """Track up/down reactions that define constrained forced context."""
+        if payload.user_id == self.user.id or payload.user_id not in self.allowed_users:
+            return
+
+        emoji = str(payload.emoji)
+        if emoji not in CONTEXT_UP_EMOJIS and emoji not in CONTEXT_DOWN_EMOJIS:
+            return
+
+        context_key = self._context_storage_key(payload.channel_id)
+        db = get_message_db()
+        marker = db.get_context_marker(context_key)
+        if not marker or (marker.get("mode") or "").lower() != "constrained":
+            return
+
+        channel = self.get_channel(payload.channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(payload.channel_id)
+            except Exception as exc:
+                logger.warning(
+                    "%s failed to fetch channel %s for context reaction: %s",
+                    self.name,
+                    payload.channel_id,
+                    exc,
+                )
+                return
+
+        reaction_user_name = str(payload.user_id)
+        try:
+            reaction_user = await self.fetch_user(payload.user_id)
+            reaction_user_name = getattr(reaction_user, "name", reaction_user_name)
+        except Exception:
+            pass
+
+        updated_marker = await self._backfill_constrained_markers_from_reactions(
+            channel,
+            marker=marker,
+            force_rescan=True,
+            updated_by_user_id=payload.user_id,
+            updated_by_username=reaction_user_name,
+        )
+        logger.info(
+            "%s synchronized constrained context after %s reaction %s on channel %s message %s by user %s start=%s end=%s",
+            self.name,
+            "removing" if removed else "adding",
+            emoji,
+            payload.channel_id,
+            payload.message_id,
+            payload.user_id,
+            updated_marker.get("forced_start_message_id") if updated_marker else None,
+            updated_marker.get("forced_end_message_id") if updated_marker else None,
+        )
+
     async def on_message(self, message):
         """Handle incoming messages."""
         user_id = message.author.id
@@ -1378,12 +3792,104 @@ class MultiBot(discord.Client):
         # Ignore messages from the bot itself.
         if message.author == self.user:
             return
+        # The exact science channel is handled before history storage or any Grok path.
+        if self.name == "Tommy":
+            if await self.vera_rubin_bridge.handle_message(self, message):
+                return
+        # Arc's authorized server requests must remain available while a private
+        # task boundary is active. This parser recognizes only three constrained
+        # actions and does not store or log the DM.
+        bob_operator_context = (
+            self.name == "Bob"
+            and (
+                isinstance(message.channel, discord.DMChannel)
+                or self.user.mentioned_in(message)
+            )
+        )
+        if (
+            bob_operator_context
+            and GAME_SERVER_CONTROLLER.is_authorized(user_id)
+            and await self.handle_game_server_command(message)
+        ):
+            return
+        # Arc's first-class tool route recognizes bounded operational requests
+        # before any private mode or normal Bob history path. It stores only
+        # structured pending fields and never stores the free-form DM.
+        if self.name == "Bob":
+            if await self.arc_bob_router.handle_message(
+                self,
+                message,
+                bot_user_id=self.user.id,
+            ):
+                return
+        # Exact Arc MMF and campaign commands use the same first-class boundary.
+        # They must remain usable even when private Palworld chat mode is on.
+        if self.name == "Bob":
+            if await self.handle_mmf_admin_command(message):
+                return
+        if bob_operator_context and user_id in CAMPAIGN_OPERATOR_IDS:
+            if await self.handle_campaign_admin_command(message):
+                return
+        # Palworld mode remains a hard private boundary for any Arc DM that the
+        # first-class tool route did not already execute.
+        if self.name == "Bob":
+            if await self.palworld_arc_link.handle_message(
+                message,
+                bot_user_id=self.user.id,
+            ):
+                return
+        # Bobbler is an exact, staff-only priority route. Keep it ahead of the
+        # tax privacy quarantine, message DB, previews, downloads, and LLMs.
+        if self.name == "Bob":
+            if await self.bobbler_intake.handle_message(
+                message,
+                bot_user_id=self.user.id,
+                allowed_user_ids=self.allowed_users,
+            ):
+                return
+        # This privacy boundary must remain ahead of the general message DB,
+        # preview logging, history retrieval, attachment handling, and LLM path.
+        if (
+            self.name == "Bob"
+            and self.worker_tax_intake.enabled
+            and isinstance(message.channel, discord.DMChannel)
+        ):
+            try:
+                if await self.worker_tax_intake.handle_dm(message):
+                    return
+            except Exception:
+                logger.error("Bob worker-tax intake blocked: unexpected_failure.")
+                try:
+                    await message.channel.send(
+                        TEMPORARILY_UNAVAILABLE,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except Exception:
+                    logger.warning("Bob worker-tax safe response delivery failed.")
+                return
+        # Campaign contacts can contain private email addresses. Process them
+        # before the general message database/history path.
+        if (
+            self.name == "Bob"
+            and isinstance(message.channel, discord.DMChannel)
+            and await self.handle_campaign_contact_response(message)
+        ):
+            return
+        # Store every incoming message to local DB (deduped via OR IGNORE)
+        try:
+            get_message_db().store_message(message)
+        except Exception:
+            pass
         if self.name == "Bob":
             if (
                 message.guild
                 and message.channel.id == self.announcement_channel_id
                 and message.author.id == self.announcement_author_id
                 and self.user.mentioned_in(message)
+                and parse_campaign_command(
+                    message.content,
+                    bot_user_id=self.user.id,
+                ) is None
             ):
                 if message.id not in self.campaigns:
                     await self.register_announcement_campaign(message)
@@ -1397,9 +3903,6 @@ class MultiBot(discord.Client):
         # General DM command handling
         if isinstance(message.channel, discord.DMChannel):
             if self.name == "Bob":
-                handled = await self.handle_campaign_contact_response(message)
-                if handled:
-                    return
                 normalized_content = (message.content or "").strip()
                 normalized_lower = normalized_content.lower()
                 export_triggers = (
@@ -1458,6 +3961,13 @@ class MultiBot(discord.Client):
 
         is_dm = isinstance(message.channel, discord.DMChannel)
         if is_dm and not is_allowed_user:
+            logger.debug(
+                "%s ignoring DM message_id=%s from non-allowed user %s(%s)",
+                self.name,
+                message.id,
+                message.author,
+                user_id,
+            )
             return
 
         parent_channel_id = None
@@ -1478,6 +3988,45 @@ class MultiBot(discord.Client):
             elif is_in_thread and thread_parent_allowed:
                 should_handle = True
 
+        log_method = logger.info if should_handle else logger.debug
+        log_method(
+            "%s received message_id=%s author=%s(%s) channel=%s guild=%s dm=%s mentioned=%s allowed_user=%s attachments=%s content='%s'",
+            self.name,
+            message.id,
+            message.author,
+            user_id,
+            message.channel.id,
+            getattr(message.guild, "id", None),
+            is_dm,
+            is_mentioned,
+            is_allowed_user,
+            len(message.attachments),
+            preview_text(message.content, 160),
+        )
+        log_method(
+            "%s routing decision for message_id=%s: should_handle=%s channel_allowed=%s thread_parent_allowed=%s",
+            self.name,
+            message.id,
+            should_handle,
+            channel_is_allowed,
+            thread_parent_allowed,
+        )
+
+        admin_command_allowed = is_allowed_user and (is_dm or is_mentioned)
+        if admin_command_allowed:
+            handled = await self.handle_campaign_admin_command(message)
+            if handled:
+                return
+            handled = await self.handle_research_run_command(message)
+            if handled:
+                return
+            handled = await self.handle_game_server_command(message)
+            if handled:
+                return
+            handled = await self.handle_context_command(message)
+            if handled:
+                return
+
         if should_handle:
             try:
                 await self.handle_message(message)
@@ -1487,6 +4036,14 @@ class MultiBot(discord.Client):
 
     async def on_raw_reaction_add(self, payload):
         """React to emoji events for image DMs and Bob's campaign tracking."""
+        if self.name == "Tommy":
+            if await self.vera_rubin_bridge.handle_reaction(self, payload):
+                return
+        try:
+            await self.handle_context_reaction(payload)
+        except Exception as exc:
+            logger.error("Error in handle_context_reaction: %s", exc, exc_info=True)
+
         if self.image_dm_enabled:
             try:
                 await self.handle_image_dm_reaction(payload)
@@ -1494,7 +4051,24 @@ class MultiBot(discord.Client):
                 logger.error("Error in handle_image_dm_reaction: %s", exc, exc_info=True)
 
         if self.name == "Bob":
+            try:
+                await self.handle_bob_image_followup_reaction(payload)
+            except Exception as exc:
+                logger.error("Error in handle_bob_image_followup_reaction: %s", exc, exc_info=True)
             await self.handle_campaign_reaction(payload)
+
+    async def on_raw_reaction_remove(self, payload):
+        """Keep constrained context markers in sync when arrow reactions are removed."""
+        try:
+            await self.handle_context_reaction(payload, removed=True)
+        except Exception as exc:
+            logger.error("Error in handle_context_reaction remove: %s", exc, exc_info=True)
+
+        if self.name == "Bob":
+            try:
+                self.handle_bob_image_followup_reaction_remove(payload)
+            except Exception as exc:
+                logger.error("Error in handle_bob_image_followup_reaction_remove: %s", exc, exc_info=True)
 
     async def handle_download_command(
         self,
@@ -2006,6 +4580,8 @@ class MultiBot(discord.Client):
         # Prepare variables for image handling
         image_urls = []
         user_input_for_llm = user_message # Default to user message text
+        replied_bob_image = None
+        selected_bob_image = None
 
         # Specific logic for Bob to handle images
         if self.name == "Bob" and message.attachments:
@@ -2017,34 +4593,116 @@ class MultiBot(discord.Client):
             # User input text remains the message content
             user_input_for_llm = user_message
             logger.info(f"Bob will process {len(image_urls)} images with text: '{user_input_for_llm}'")
+            stale_followup_image = self.get_bob_followup_image(message.channel.id, message.author.id)
+            if stale_followup_image:
+                await self.clear_bob_followup_image(stale_followup_image, remove_reaction=False)
+                logger.debug(
+                    "Bob cleared stale queued follow-up image for user %s in channel %s because the user uploaded a new image.",
+                    message.author.id,
+                    message.channel.id,
+                )
         else:
             # Fallback or other bots: use existing attachment processing
             # This might create a list payload if an image is attached for other bots
             user_input_for_llm = await self.process_attachments(message, user_message, user_name)
 
-        # Get channel history - CUSTOM FOR GEORGE AND CLAUDE (approved users)
-        if self.name == "George":
-            channel_history_text = await fetch_messages(message.channel.id, self.token, total_limit=50)
-        elif self.name == "Claude" and message.author.id in allowed_users:
-            channel_history_text = await fetch_messages(message.channel.id, self.token, total_limit=50)
-        else:
-            # Get channel history
-            channel_history_text = await fetch_messages(message.channel.id, self.token)
-        history_text = self.format_history(channel_history_text)
+        if self.name == "Bob" and not image_urls:
+            replied_bob_image = await self.get_referenced_bob_image_for_followup(message)
+            if replied_bob_image:
+                image_urls.append(replied_bob_image["url"])
+                if isinstance(user_input_for_llm, str):
+                    user_input_for_llm = (
+                        f"{user_input_for_llm}\n\n"
+                        "[Reference image automatically attached from the Bob image message you're replying to. "
+                        "If you want a fresh image instead, say so explicitly.]"
+                    )
+                logger.info(
+                    "Bob auto-attached reply-target image %s for user %s in channel %s",
+                    replied_bob_image.get("filename"),
+                    message.author.id,
+                    message.channel.id,
+                )
+                stale_followup_image = self.get_bob_followup_image(message.channel.id, message.author.id)
+                if stale_followup_image:
+                    await self.clear_bob_followup_image(stale_followup_image, remove_reaction=False)
+                    logger.debug(
+                        "Bob cleared stale queued follow-up image for user %s in channel %s because the user replied to a specific image.",
+                        message.author.id,
+                        message.channel.id,
+                    )
 
-        # Build user map for mention replacement
-        self.build_user_map(channel_history_text)
+        if self.name == "Bob" and not image_urls:
+            selected_bob_image = self.get_bob_followup_image(message.channel.id, message.author.id)
+            if selected_bob_image:
+                image_urls.append(selected_bob_image["url"])
+                if isinstance(user_input_for_llm, str):
+                    user_input_for_llm = (
+                        f"{user_input_for_llm}\n\n"
+                        "[Reference image automatically attached from your 👍 reaction on Bob's previous image. "
+                        "If this is a follow-up art request, edit that image unless the user explicitly asks for a fresh one.]"
+                    )
+                logger.info(
+                    "Bob auto-attached reaction-selected image %s for user %s in channel %s",
+                    selected_bob_image.get("filename"),
+                    message.author.id,
+                    message.channel.id,
+                )
+
+        channel_history_text, history_text = await self.build_history_context(
+            message,
+            has_attachments=bool(message.attachments),
+        )
+
+        if (
+            self.name == "Bob"
+            and isinstance(message.channel, discord.DMChannel)
+        ):
+            atlas_project_context = build_velkhan_project_context(
+                message.author.id,
+                user_message,
+            )
+            if atlas_project_context:
+                history_text = (
+                    f"{history_text}\n\n{atlas_project_context}"
+                    if history_text
+                    else atlas_project_context
+                )
+                logger.info(
+                    "Bob added %s characters of bounded Atlas LYS project context for user %s.",
+                    len(atlas_project_context),
+                    message.author.id,
+                )
 
         recent_channel_images = []
-        recent_videos = []
         if self.name == "Bob":
             recent_channel_images = self.collect_recent_images(channel_history_text)
-            recent_videos = self.get_recent_videos(message.channel.id)
-
-        # Handle message queue if enabled
-        if self.message_queue:
-            await self.message_queue.put((user_message, message.channel, history_text))
-            return
+            if (
+                not image_urls
+                and not selected_bob_image
+                and isinstance(message.channel, discord.DMChannel)
+                and bob_message_looks_like_image_followup(user_message)
+            ):
+                implicit_bob_image = self.get_recent_bob_image_for_followup(recent_channel_images)
+                if implicit_bob_image and bob_recent_image_is_safe_implicit_followup(implicit_bob_image):
+                    image_urls.append(implicit_bob_image["url"])
+                    if isinstance(user_input_for_llm, str):
+                        user_input_for_llm = (
+                            f"{user_input_for_llm}\n\n"
+                            "[Reference image automatically attached from Bob's most recent image in this DM "
+                            "because your message looks like a follow-up edit request. If you want a fresh image instead, say so explicitly.]"
+                        )
+                    logger.info(
+                        "Bob auto-attached recent DM image %s for follow-up edit request from user %s in channel %s",
+                        implicit_bob_image.get("filename"),
+                        message.author.id,
+                        message.channel.id,
+                    )
+                elif implicit_bob_image:
+                    logger.debug(
+                        "Bob skipped implicit DM image follow-up for user %s in channel %s because the most recent Bob image was too old.",
+                        message.author.id,
+                        message.channel.id,
+                    )
 
         # Prepare arguments for get_response
         response_args = {
@@ -2059,8 +4717,10 @@ class MultiBot(discord.Client):
             response_args['image_urls'] = image_urls
         if self.name == "Bob" and recent_channel_images:
             response_args['recent_images'] = recent_channel_images
-        if self.name == "Bob":
-            response_args['recent_videos'] = recent_videos
+
+        # George: 4K images for allowed users, 1K for everyone else
+        if self.name == "George":
+            response_args['default_image_size'] = "4K" if message.author.id in allowed_users else "1K"
 
         # Clean up args: remove system_prompt if bob_system_prompt exists, and vice versa
         if self.name == "Bob":
@@ -2068,16 +4728,15 @@ class MultiBot(discord.Client):
         else:
             response_args.pop('bob_system_prompt', None)
 
-        # Start typing indicator and create non-blocking task for LLM response
+        # Start the LLM response with a throttled typing heartbeat.
+        # Discord can rate limit typing events independently of normal messages;
+        # a typing 429 should never prevent the actual response from running.
         async def start_typing_and_process():
-            async with message.channel.typing():
-                # Start the LLM response task in background
-                task = asyncio.create_task(self.process_llm_response_task(message, response_args))
-                # Track the task
-                self.active_response_tasks[message_id] = task
-                
-                # Wait for the task to complete (but typing indicator keeps Discord responsive)
-                await task
+            try:
+                await self._run_response_task_with_typing(message, response_args, message_id)
+            finally:
+                if selected_bob_image:
+                    await self.clear_bob_followup_image(selected_bob_image, remove_reaction=True)
         
         # Create the typing+processing task but don't await it here
         # This allows the Discord event loop to continue processing other events
@@ -2105,7 +4764,8 @@ class MultiBot(discord.Client):
                 content.rfind(' ', current_pos, current_pos + max_length)
             ]
 
-            split_point = max(x for x in split_candidates if x != -1)
+            valid_split_points = [x for x in split_candidates if x != -1]
+            split_point = max(valid_split_points) if valid_split_points else current_pos + max_length
 
             if split_point <= current_pos:
                 split_point = current_pos + max_length
@@ -2113,11 +4773,29 @@ class MultiBot(discord.Client):
             chunks.append(content[current_pos:split_point].strip(' \t'))
             current_pos = split_point + 1
 
+        logger.info(
+            "%s prepared %s outgoing chunk(s) for channel %s total_len=%s",
+            self.name,
+            len(chunks),
+            getattr(channel, "id", "dm"),
+            len(content),
+        )
+
         for i, chunk in enumerate(chunks):
             try:
+                chunk_to_send = chunk
                 if len(chunks) > 1:
-                    chunk = f"[{i+1}/{len(chunks)}] {chunk}"
-                await channel.send(chunk)
+                    chunk_to_send = f"[{i+1}/{len(chunks)}] {chunk}"
+                logger.info(
+                    "%s sending chunk %s/%s to channel %s len=%s preview='%s'",
+                    self.name,
+                    i + 1,
+                    len(chunks),
+                    getattr(channel, "id", "dm"),
+                    len(chunk_to_send),
+                    preview_text(chunk_to_send),
+                )
+                await channel.send(chunk_to_send)
                 if i < len(chunks) - 1:
                     await asyncio.sleep(0.5)
             except discord.errors.HTTPException as e:
@@ -2130,13 +4808,13 @@ class MultiBot(discord.Client):
             await asyncio.sleep(0)
 
     async def save_thinking_process(self, thinking_text, message_id):
-        """Save thinking process - placeholder for non-thinking bots like Sybil."""
+        """Save thinking process - placeholder for non-thinking bots."""
         # For non-thinking bots, just return None since there's no thinking to save
         return None
 
     async def send_chunked_response(self, channel, content, thinking_file=None):
         """Send a response with optional thinking file - delegates to send_chunked_message."""
-        # thinking_file is ignored since Sybil doesn't generate thinking files
+        # thinking_file is ignored for bots that do not generate thinking files.
         await self.send_chunked_message(channel, content)
 
     def replace_user_mentions(self, response_text, message):
@@ -2172,148 +4850,6 @@ class MultiBot(discord.Client):
             final_lines.append(" ".join(final_words).strip())
 
         return "\n".join(line for line in final_lines if line)
-
-    async def process_message_queue(self):
-        """Process messages in queue for bots that use message queues."""
-        if not self.message_queue:
-            return
-
-        while True:
-            try:
-                user_input, channel, history_text = await self.message_queue.get()
-
-                original_message = None
-                if hasattr(channel, 'last_message') and channel.last_message:
-                    original_message = channel.last_message
-                elif hasattr(channel, 'history'):
-                    async for message in channel.history(limit=1):
-                        original_message = message
-                        break
-
-                response = await self.get_response(user_input, self.system_prompt, history_text)
-
-                def get_mention_prefix():
-                    if original_message and hasattr(original_message.author, 'mention'):
-                        return f"{original_message.author.mention} "
-                    return ""
-
-                if hasattr(response, 'content') and isinstance(response.content, list):
-                    thinking_text = ""
-                    response_content = []
-
-                    for block in response.content:
-                        if hasattr(block, 'type'):
-                            if block.type == 'thinking':
-                                thinking_text = block.thinking
-                            elif block.type == 'text':
-                                text = block.text.strip()
-                                if text:
-                                    lines = text.split('\n')
-
-                                    for line in lines:
-                                        line = line.strip()
-                                        if line:
-                                            if line.startswith(('- ', '• ', '* ')):
-                                                response_content.append(f"{line}")
-                                            elif line.startswith('#'):
-                                                response_content.append(f"\n{line}")
-                                            elif line.startswith('```'):
-                                                response_content.append(line)
-                                            else:
-                                                response_content.append(f"{line}")
-                                        else:
-                                            response_content.append('')
-
-                    # Send thinking as a separate markdown block if available
-                    if thinking_text:
-                        thinking_message = f"**Thinking Process:**\n```\n{thinking_text}\n```"
-                        await self.send_chunked_message(channel, thinking_message)
-
-                    if response_content:
-                        mention_prefix = get_mention_prefix()
-                        response_text = '\n'.join(response_content)
-                        response_text = mention_prefix + self.replace_user_mentions(response_text, original_message) if original_message else response_text
-                        await self.send_chunked_message(channel, response_text)
-
-                elif isinstance(response, tuple):
-                    thinking_text, response_text = response
-                    thinking_file = None
-                    if thinking_text:
-                        thinking_file = await self.save_thinking_process(thinking_text, original_message.id if original_message else None)
-                    if response_text:
-                        mention_prefix = get_mention_prefix()
-                        response_text = mention_prefix + self.replace_user_mentions(response_text, original_message) if original_message else response_text
-                        await self.send_chunked_response(channel, response_text, thinking_file)
-
-                elif isinstance(response, dict):
-                    video_metadata = response.get("video_metadata")
-                    if response.get("content"):
-                        mention_prefix = get_mention_prefix()
-                        content_str = self.replace_user_mentions(response["content"], original_message) if original_message else response["content"]
-                        content_str = mention_prefix + content_str
-                        await self.send_chunked_message(channel, content_str)
-                    
-                    # Handle image from URL
-                    if response.get("image_url"):
-                        await channel.send(response["image_url"])
-                    
-                    # Handle image from local file path (new Bob method)
-                    if response.get("image_path"):
-                        try:
-                            with open(response["image_path"], 'rb') as img_file:
-                                image_file = discord.File(img_file)
-                                await channel.send(file=image_file)
-                                logger.info(f"Sent image from file: {response['image_path']}")
-                            
-                            # Clean up the image file after sending
-                            try:
-                                os.remove(response["image_path"])
-                                logger.info(f"Deleted temporary image file: {response['image_path']}")
-                            except Exception as cleanup_error:
-                                logger.warning(f"Failed to clean up image file: {cleanup_error}")
-                        except Exception as e:
-                            logger.error(f"Error sending image file: {e}")
-                            await channel.send("Sorry, I couldn't send the generated image.")
-
-                    # Handle video from local file path
-                    if response.get("video_path"):
-                        try:
-                            with open(response["video_path"], 'rb') as video_file_handle:
-                                video_file = discord.File(video_file_handle)
-                                await channel.send(file=video_file)
-                                logger.info(f"Sent video from file: {response['video_path']}")
-
-                            if self.name == "Bob" and video_metadata:
-                                self.store_generated_video(message.channel.id, video_metadata)
-
-                            try:
-                                os.remove(response["video_path"])
-                                logger.info(f"Deleted temporary video file: {response['video_path']}")
-                            except Exception as cleanup_error:
-                                logger.warning(f"Failed to clean up video file: {cleanup_error}")
-                        except Exception as e:
-                            logger.error(f"Error sending video file: {e}")
-                            await channel.send("Sorry, I couldn't send the generated video.")
-                    elif self.name == "Bob" and video_metadata:
-                        self.store_generated_video(message.channel.id, video_metadata)
-
-                elif response:
-                    mention_prefix = get_mention_prefix()
-                    response_text = mention_prefix + self.replace_user_mentions(response, original_message) if original_message else response
-                    await self.send_chunked_message(channel, response_text)
-
-                self.message_queue.task_done()
-
-            except Exception as e:
-                logger.error(f"Error processing message from queue: {e}", exc_info=True)
-                try:
-                    error_message = f"Sorry, I encountered an error while processing your message: {str(e)}"
-                    await channel.send(error_message)
-                except:
-                    logger.error("Failed to send error message to channel")
-                finally:
-                    self.message_queue.task_done()
-                    continue
 
     def is_supported_image(self, filename):
         """Check if the file is a supported image type."""
@@ -2412,11 +4948,10 @@ class MultiBot(discord.Client):
 
     def format_history(self, channel_history):
         """Format channel history into a text block."""
-        history_text = '\n'.join(
-            [f"{msg['timestamp']}: {msg['username']}: {msg['content']}" for msg in channel_history]
+        return '\n'.join(
+            f"{msg['timestamp']}: {msg['username']}: {msg['content']}"
+            for msg in channel_history
         )
-        history_text += f"\nTotal messages fetched: {len(channel_history)}"
-        return history_text
 
     def collect_recent_images(self, channel_history, limit=5):
         """Return metadata for the most recent image attachments in the channel."""
@@ -2449,35 +4984,15 @@ class MultiBot(discord.Client):
 
         return recent_images
 
-    def store_generated_video(self, channel_id, video_metadata, limit=10):
-        """Persist metadata about generated or remixed videos for future remixing."""
-        if not video_metadata or not video_metadata.get('video_id'):
-            return
-
-        metadata_copy = dict(video_metadata)
-        metadata_copy.setdefault('created_at', datetime.now(timezone.utc).isoformat())
-        video_id = metadata_copy.get('video_id')
-        if video_id and not video_id.startswith("video_"):
-            metadata_copy['video_id'] = f"video_{video_id}"
-            metadata_copy.setdefault('video_id_short', video_id)
-        elif video_id:
-            metadata_copy.setdefault('video_id_short', video_id[6:] if video_id.startswith("video_") else video_id)
-
-        videos = self.generated_videos.setdefault(channel_id, [])
-        videos[:] = [video for video in videos if video.get('video_id') != metadata_copy['video_id']]
-        videos.append(metadata_copy)
-        if len(videos) > limit:
-            del videos[:-limit]
-
-    def get_recent_videos(self, channel_id, limit=5):
-        """Return the most recent generated/remixed videos for the channel."""
-        videos = self.generated_videos.get(channel_id, [])
-        if not videos:
-            return []
-        return [dict(video) for video in reversed(videos[-limit:])]
-
     async def cleanup_tasks(self):
         """Clean up any active response tasks on shutdown."""
+        if self.name == "Tommy":
+            await self.vera_rubin_bridge.stop()
+            if self.one_shot_download_watch_task is not None:
+                self.one_shot_download_watch_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.one_shot_download_watch_task
+                self.one_shot_download_watch_task = None
         if self.active_response_tasks:
             logger.info(f"Cleaning up {len(self.active_response_tasks)} active response tasks for {self.name}")
             for message_id, task in self.active_response_tasks.items():
@@ -2490,15 +5005,9 @@ class MultiBot(discord.Client):
             self.active_response_tasks.clear()
 
     async def start_bot(self):
-        """Start the bot with message queue if enabled."""
+        """Start the bot client and clean up active tasks on shutdown."""
         try:
-            if self.message_queue:
-                await asyncio.gather(
-                    self.start(self.token),
-                    self.process_message_queue()
-                )
-            else:
-                await self.start(self.token)
+            await self.start(self.token)
         except Exception as e:
             logger.error(f"Error in start_bot for {self.name}: {e}")
             raise
@@ -2573,57 +5082,22 @@ class ClaudeBot(MultiBot):
             await self.export_analysis(message)
             return
 
-        # Fire off the LLM work as a background task so the event loop stays free
-        async def _claude_typing_and_respond():
-            try:
-                async with message.channel.typing():
-                    # Get channel history
-                    channel_history_text = await fetch_messages(message.channel.id, self.token)
-                    history_text = self.format_history(channel_history_text)
+        _, history_text = await self.build_history_context(
+            message,
+            has_attachments=bool(attachments_to_process),
+        )
 
-                    # Build user map for mention replacement
-                    self.build_user_map(channel_history_text)
+        response_args = {
+            "claude_system_prompt": self.system_prompt,
+            "history_text": history_text,
+            "user_input": user_message,
+            "attachments": attachments_to_process,
+        }
 
-                    # Gate concurrent LLM calls
-                    async with self.llm_semaphore:
-                        response = await get_anthropic_response(
-                            claude_system_prompt=self.system_prompt,
-                            history_text=history_text,
-                            user_input=user_message,
-                            attachments=attachments_to_process
-                        )
+        async def start_typing_and_process():
+            await self._run_response_task_with_typing(message, response_args, message.id)
 
-                    # Process response
-                    if response:
-                        await self.send_claude_response(message, response)
-                    else:
-                        await message.channel.send("*sighs* something went wrong with my processing. maybe try again?")
-            except Exception as e:
-                logger.error(f"Error in Claude response task: {e}", exc_info=True)
-                try:
-                    await message.channel.send(f"Sorry, I encountered an error: {str(e)}")
-                except Exception:
-                    logger.error("Failed to send error message to channel")
-
-        asyncio.create_task(_claude_typing_and_respond())
-
-    async def send_claude_response(self, message, response):
-        """Send Claude's response with proper formatting"""
-        if hasattr(response, 'content') and isinstance(response.content, list):
-            response_parts = []
-
-            for block in response.content:
-                if hasattr(block, 'type'):
-                    if block.type == 'text':
-                        response_parts.append(block.text)
-
-            if response_parts:
-                full_response = '\n'.join(response_parts)
-                mention_prefix = f"{message.author.mention} "
-                full_response = mention_prefix + self.replace_user_mentions(full_response, message)
-
-                # Claude's responses often have rich formatting, preserve it
-                await self.send_chunked_message(message.channel, full_response)
+        asyncio.create_task(start_typing_and_process())
 
     async def analyze_conversation_files(self, message):
         """Analyze all files shared in the conversation"""
@@ -2735,7 +5209,6 @@ async def main():
                 'response_func': get_anthropic_response,
                 'token': CLAUDE_BOT_TOKEN,
                 'kwargs': {
-                    'use_queue': True,
                     'openai_client': openai_client  # Pass the client for potential cross-functionality
                 }
             },
@@ -2755,15 +5228,6 @@ async def main():
                 'prompt': tommy_system_prompt,
                 'response_func': tommy_get_response,
                 'token': TOMMY_BOT_TOKEN,
-                'kwargs': {}
-            },
-            # Sybil - OpenRouter Moonshot AI powered bot
-            {
-                'class': MultiBot,
-                'name': 'Sybil',
-                'prompt': sybil_system_prompt,
-                'response_func': sybil_get_response,
-                'token': SYBIL_BOT_TOKEN,
                 'kwargs': {}
             }
         ]

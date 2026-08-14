@@ -1,0 +1,23 @@
+[Unit]
+Description=Atlas MMF Devbox coordinator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/services/mmf-coordinator/current
+ExecStart=/usr/bin/python3 -m mmf_worker.coordinator --host 127.0.0.1 --port 18097 --parent-group-id 40725 --token-file %h/services/mmf-coordinator/config/coordinator-token --executor-token-file %h/services/mmf-coordinator/config/executor-token --state-db %h/services/mmf-coordinator/state/jobs.sqlite3
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/services/mmf-coordinator/state
+LockPersonality=true
+RestrictSUIDSGID=true
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

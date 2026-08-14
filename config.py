@@ -41,10 +41,6 @@ class APISettings(BaseSettings):
     # Ideogram
     ideogram_api_key: str = Field(default="", alias="IDEAOGRAM_API_KEY")
 
-    # OpenRouter
-    openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
-
-
 class DiscordSettings(BaseSettings):
     """Discord bot tokens and channel configuration."""
 
@@ -59,7 +55,6 @@ class DiscordSettings(BaseSettings):
     tommy_bot_token: str = Field(default="", alias="TOMMY_BOT_TOKEN")
     bob_bot_token: str = Field(default="", alias="BOB_BOT_TOKEN")
     george_bot_token: str = Field(default="", alias="GEORGE_BOT_TOKEN")
-    sybil_bot_token: str = Field(default="", alias="SYBIL_BOT_TOKEN")
 
     # Channel IDs
     bob_announcement_channel_id: int = Field(default=772954142075387914)
@@ -68,11 +63,10 @@ class DiscordSettings(BaseSettings):
     image_dm_channel_id: int = Field(default=1019641944181329941)
 
     # Bot user IDs (for inter-bot communication filtering)
-    tommy_user_id: int = Field(default=1170147847719616542)
+    tommy_user_id: int = Field(default=1082162256235737138)
     bob_user_id: int = Field(default=1128960694172258344)
     claude_user_id: int = Field(default=1215201664974331904)
     george_user_id: int = Field(default=1317683969847988295)
-    sybil_user_id: int = Field(default=1321179670649114714)
 
     @property
     def ai_users(self) -> dict[int, str]:
@@ -81,8 +75,7 @@ class DiscordSettings(BaseSettings):
             self.tommy_user_id: "Tommy",
             self.bob_user_id: "Bob",
             self.claude_user_id: "Claude",
-            self.george_user_id: "George",
-            self.sybil_user_id: "Sybil",
+            self.george_user_id: "Kevin the Klanker",
         }
 
 
@@ -113,29 +106,18 @@ class ModelSettings(BaseSettings):
     )
 
     # Claude models
-    claude_model: str = Field(default="claude-opus-4-6")
+    claude_model: str = Field(default="claude-opus-5")
 
     # OpenAI models (Bob)
-    bob_model: str = Field(default="gpt-5.1-2025-11-13")
-    bob_image_model: str = Field(default="gpt-image-1")
-
-    # Sora video settings
-    sora_model: str = Field(default="sora-2")
-    sora_default_size: str = Field(default="720x1280")
-    sora_supported_sizes: set[str] = Field(
-        default={"720x1280", "1280x720", "1024x1792", "1792x1024"}
-    )
+    bob_model: str = Field(default="gpt-5.5")
+    bob_image_model: str = Field(default="gpt-image-2")
 
     # Tommy models
-    tommy_model: str = Field(default="gpt-4o")
+    tommy_model: str = Field(default="grok-4.6")
 
     # Gemini models (George)
     george_text_model: str = Field(default="gemini-3.1-flash-image-preview")
     george_image_model: str = Field(default="gemini-3.1-flash-image-preview")
-
-    # Sybil models
-    sybil_model: str = Field(default="qwen/qwq-32b")
-
 
 class Settings(BaseSettings):
     """Main settings class combining all configuration."""
@@ -185,7 +167,7 @@ class Settings(BaseSettings):
         if bot_name in (None, "Claude") and not self.api.anthropic_api_key:
             missing.append("ANTHROPIC_API_KEY")
 
-        if bot_name in (None, "Bob", "Tommy", "Sybil") and not self.api.openai_api_key:
+        if bot_name in (None, "Bob", "Tommy") and not self.api.openai_api_key:
             missing.append("OPENAI_API_KEY")
 
         if bot_name in (None, "George") and not self.api.gemini_api_key:
@@ -194,16 +176,12 @@ class Settings(BaseSettings):
         if bot_name in (None, "Tommy") and not self.api.xai_api_key:
             missing.append("XAI_API_KEY")
 
-        if bot_name in (None, "Sybil") and not self.api.openrouter_api_key:
-            missing.append("OPENROUTER_API_KEY")
-
         # Discord tokens
         token_map = {
             "Claude": self.discord.claude_bot_token,
             "Tommy": self.discord.tommy_bot_token,
             "Bob": self.discord.bob_bot_token,
             "George": self.discord.george_bot_token,
-            "Sybil": self.discord.sybil_bot_token,
         }
 
         if bot_name:

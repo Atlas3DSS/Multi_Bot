@@ -7,6 +7,10 @@ env/
 .env
 .env.*
 
+# --- Local assistant/tool state --------------------------
+.claude/
+.codex
+
 # --- Access control (contains Discord IDs) ---------------
 allowed.py
 
@@ -17,6 +21,7 @@ __pycache__/
 # --- Runtime data ----------------------------------------
 downloads/
 campaign_data/
+message_data/
 mmf_usernames.csv
 bot.log
 bob_log.txt
@@ -29,7 +34,7 @@ bob_image_*.png
 # --- Junk files from bad pip installs / terminal escapes --
 =1.0.0
 =10.0.0
-[B
+\[B
 
 # --- Backups ---------------------------------------------
 backups/

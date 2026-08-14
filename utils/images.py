@@ -14,6 +14,30 @@ logger = logging.getLogger(__name__)
 # Maximum file size in bytes (5MB)
 MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024
 
+IMAGE_FORMAT_MIME_TYPES = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "GIF": "image/gif",
+    "WEBP": "image/webp",
+}
+
+
+def get_image_mime_type(image_data: bytes, fallback: str = "image/jpeg") -> str:
+    """
+    Detect an image MIME type from encoded bytes.
+
+    Discord filenames and Pillow resize output can disagree about the final
+    image format, so API payloads should use the bytes as the source of truth.
+    """
+    try:
+        with Image.open(io.BytesIO(image_data)) as img:
+            image_format = (img.format or "").upper()
+    except Exception as e:
+        logger.warning("Failed to detect image MIME type: %s", e)
+        return fallback
+
+    return IMAGE_FORMAT_MIME_TYPES.get(image_format, fallback)
+
 
 def resize_image_if_needed(
     image_data: bytes,

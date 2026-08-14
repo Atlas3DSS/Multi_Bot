@@ -3,7 +3,7 @@
 ## Project Structure & Module Organization
 - `main.py` is the orchestration layer: it loads environment secrets, wires in agent prompts, and coordinates Discord traffic alongside the optional web process. Treat it as the single entry point when adding cross-agent behavior.
 - `server.py` hosts the Flask/Waitress health endpoints and can spawn the async bot process; keep deployment-specific changes here.
-- Persona logic lives in `tommy_utils.py`, `bob_utils.py`, `claude_utils.py`, `george_utils.py`, and `sybil_utils.py`, while shared prompt text sits in `prompts.py`. Mirror these patterns for new agents and register the persona in `prompts.py`.
+- Persona logic lives in `tommy_utils.py`, `bob_utils.py`, `claude_utils.py`, and `george_utils.py`, while shared prompt text sits in `prompts.py`. Mirror these patterns for new agents and register the persona in `prompts.py`.
 - Access control and lookup data reside in `allowed.py` and `mmf_usernames.csv`. Update them in tandem with operational runbooks to avoid desyncs. All personas now share a single public reply channel (`1099070370671243384`); outside that channel only allowlisted users receive responses (including DMs).
 - Announcement outreach state now persists under `campaign_data/`. Each @Bob announcement spawns a dated SQLite file plus a `campaigns.json` registry so we can resume tracking after restarts.
 - Asset files (`bob_image_*.png`), logs (`bot.log`), and local tooling (`venv/`) stay out of source control; regenerate or ignore them as needed.
@@ -20,7 +20,7 @@
 ## Stack Overview
 - Runtime: Python 3 async Discord clients (`discord.py`), OpenAI/Anthropic/Gemini SDKs, Flask/Waitress health server, dotenv-based configuration loading.
 - Entry points: `main.py` orchestrates all personas with the `MultiBot` client; `server.py` exposes health checks or starts the bot process for deployments.
-- Persona modules: `bob_utils.py`, `tommy_utils.py`, `claude_utils.py`, `george_utils.py`, `sybil_utils.py` each define system prompts, tool wiring, and a `get_response` bridge consumed by `MultiBot`.
+- Persona modules: `bob_utils.py`, `tommy_utils.py`, `claude_utils.py`, and `george_utils.py` each define system prompts, tool wiring, and a `get_response` bridge consumed by `MultiBot`.
 - Data & state: `allowed.py` centralizes allowlists; campaign history lives in `campaign_data/` SQLite files plus `campaigns.json`; transient assets (images/logs) stay untracked.
 - Channel policy: bots reply publicly only in `<#1099070370671243384>`; other channels and DMs are restricted to IDs in `allowed_users`.
 - Observability: structured logging per module; campaign DM activity persisted via SQLite with on-demand CSV export commands.
