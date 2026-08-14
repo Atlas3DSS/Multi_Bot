@@ -52,37 +52,21 @@ MyMiniFactory private web endpoints
 - Completed member jobs erase email, MMF username, and Discord user ID from the
   coordinator job row. Manual/retry jobs retain the contact only while needed.
 
-## Arc's Bob commands
+## Arc's private Bob route
 
-Run these in Bob's DM, or mention Bob in an allowed staff context. While Arc's
-private `!palworld` mode is on, that boundary intentionally captures the DM and
-MMF commands wait until Palworld mode is off.
+Arc can use plain language in Bob's DM. Bob recognizes bounded Palworld,
+campaign, and MMF requests before private modes, message history, tax intake,
+attachments, or Bob's general prompt. The router uses one strict tool decision
+with API storage disabled. It stores no free-form Arc message or model response.
 
-## Arc acceptance session
+The only durable context is a mode-`0600` JSON file with an optional child group
+name and a one-hour structured pending request. This context lets Arc say
+`same group` or answer one focused follow-up question. Bob never stores the
+original wording in this state.
 
-The temporary acceptance route lets Arc test this candidate with Codex through
-Bob's DM. It runs before Bob's normal prompts, history, attachments, campaign,
-tax, and general-chat routes. The Palworld private route remains first, so Arc
-must turn `!palworld` mode off before MMF acceptance starts.
-
-```text
-!mmf test on
-!mmf test status
-!mmf test off
-```
-
-While the route is on, exact MMF commands pass through to the deterministic
-MMF handler. All other Arc DM text stays outside Bob's normal flow. Bob stores
-only session timestamps and Discord message IDs in
-`/var/lib/multibot/mmf-acceptance/session.json`. Bob does not store the test
-text, attachments, prompt history, or model responses in application state.
-
-Attachments are rejected without inspection. Arc can send safe error text and
-test notes for the live Codex session to answer in the same DM.
-
-An exact `GO` or `!mmf go` from Arc's immutable Discord ID records approval for
-PR #1. Similar phrases do not approve the merge. Codex must verify the exact DM
-message and complete final validation before merging the PR.
+Arc-facing replies use human campaign, group, and item names. Numeric MMF group
+and object identifiers remain internal. The retired acceptance route is not
+wired into Bob and cannot capture Arc's DMs.
 
 ### New child subgroup from Box
 
@@ -95,23 +79,15 @@ exact name is used for both the subgroup and MMF object match. For a file, the
 exact filename and extensionless name are both considered; exactly one MMF
 object must match or the job stops for manual review.
 
-### Existing child subgroup from Box
+### Human-named child subgroup
 
 ```text
-!mmf existing <subgroup URL or ID> | "exact Box item"
+!mmf group "Child Group Name" | "exact Box item"
 ```
 
-The subgroup must live directly under `40725`. The Box item is resolved before
-the exact MMF object is selected.
-
-### Explicit MMF fallback
-
-```text
-!mmf share <subgroup URL or ID> | <exact MMF object title or ID>
-```
-
-Use this only when the Box name and MMF title intentionally differ. It still
-performs the same live child-parent proof.
+Arc can also say `add Test_Item_1 to Giveaway Test`. Bob creates or reuses the
+named child, shares the exact item, waits for the private executor's final
+result, and then reports verified completion or the safe failure reason.
 
 ### Status and recovery
 
@@ -156,6 +132,29 @@ performs the same live child-parent proof.
   use bounded exponential backoff and stop after six attempts.
 - Redeem notifications are idempotent: an already-notified member is a no-op.
 
+## Child deletion and scoped backups
+
+Arc names one child group in plain language. Bob never accepts
+`Atlas Coin Network` as the deletion target.
+
+Before deletion, the Workstation executor:
+
+1. Resolves exactly one direct child by name.
+2. Captures only that child and its descendants.
+3. Writes and reloads a private integrity-protected snapshot.
+4. Re-reads the same subtree and stops if an assignment changed.
+5. Calls the exact derived delete route.
+6. Verifies that the parent changed only by removal of that child.
+
+A child deletion does not trigger an account-wide or parent-wide backup. The
+snapshot includes the child's parent relationship, objects, member names,
+email addresses, notification state, and descendants. Browser cookies,
+authorization headers, tokens, and user-agent values are excluded.
+
+If MyMiniFactory rejects deletion after the snapshot, Bob reports that the
+scoped backup succeeded and that the named child remains. Bob never reports a
+successful deletion without the post-state proof.
+
 ## Service files and state
 
 ### Workstation
@@ -164,6 +163,7 @@ performs the same live child-parent proof.
 - Dedicated Chrome profile: `%LOCALAPPDATA%\Atlas\MMF-Automation-Chrome`
 - Executor token: `%LOCALAPPDATA%\Atlas\MMF-Automation\config\executor-token`
 - Safe digest database: `%LOCALAPPDATA%\Atlas\MMF-Automation\state\executions.sqlite3`
+- Scoped deletion backups: `%LOCALAPPDATA%\Atlas\MMF-Automation\state\group-backups`
 - Listener: `127.0.0.1:18096`
 
 The executor needs the Windows Python environment from
@@ -183,6 +183,8 @@ Incoming root, and Chrome remote debugging on `127.0.0.1:9223`.
 
 - Coordinator token: `/etc/multibot/mmf-coordinator.token`
 - Bob URL: `MMF_COORDINATOR_URL=http://127.0.0.1:18097`
+- Arc router state: `/var/lib/multibot/arc-bob-router/state.json`
+- Optional model override: `ARC_BOB_ROUTER_MODEL`
 - No MMF database, browser cookie, Box path, or executor token.
 
 ## Validation performed for this candidate
@@ -198,3 +200,10 @@ Incoming root, and Chrome remote debugging on `127.0.0.1:9223`.
 - Simulated Arc/non-Arc commands, parent rejection, reaction contact queuing,
   pending-before-binding promotion, redeem notification flags, coordinator HTTP,
   and response privacy.
+- Verified that a deletion snapshot contains only the named child subtree. The
+  parent and siblings remain outside the backup scope.
+- Verified that an upstream deletion failure leaves the scoped snapshot valid
+  and the named child intact.
+- Verified that Arc's tool decision uses one strict function call with API
+  storage and parallel tool calls disabled. Recognized requests run before
+  Bob's private modes and normal history path.

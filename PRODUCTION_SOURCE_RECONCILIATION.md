@@ -41,3 +41,18 @@ Palworld, NULSPEC, worker-tax, Bobbler, Tom Rubin, and Atlas intake behavior.
 - The Devbox systemd unit passes `systemd-analyze --user verify`.
 - The source tree contains no raw HAR, token, `.env`, runtime SQLite database,
   pasted credential, or active Sybil reference.
+
+## 2026-08-14 production continuity update
+
+Before the permanent Arc tool route was deployed, the active Droplet release
+contained Tommy's one-shot download watcher and three source files that were
+not yet in Git. This branch now tracks `one_shot_downloads.py`,
+`provision_one_shot.py`, and `test_one_shot_downloads.py`. The matching import,
+startup task, delivery loop, and shutdown cleanup remain in `main.py`.
+
+The deployment cloned the active immutable release and overlaid only the
+reviewed Arc and MMF files. Validation included 177 local tests, 18 Windows
+executor tests, 18 Devbox coordinator tests, 86 focused Droplet tests, both
+one-shot download policies, and a live strict-tool contract call. Production
+started one instance of each Discord bot with zero service restarts and zero
+error-priority log entries.

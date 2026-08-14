@@ -62,7 +62,7 @@ When you want your local progress back on multiplayer, fully close Palworld and 
 
 `!steam_update` safely handles a new Palworld dedicated-server patch. Bob serializes the maintenance request, makes a cold save backup, stops Palworld if it is running, downloads and validates the Steam dedicated-server app, restores the server's prior running state, waits for readiness, and reports only verified success. If SteamCMD fails, the updater deliberately leaves a potentially partial install stopped instead of launching it.
 
-Only your Discord account is authorized—even the server owner cannot use these commands. `!steam_update` works whether private Palworld mode is on or off. Existing `!server`, `!reboot`, and `!deny` remain separate operator commands; turn Palworld mode off before using one so the private-mode bypass cannot trigger it accidentally. Run `!palworld help` to show this guide again. If PowerShell, Steam Cloud, or a save check fails, stop and tell me the exact safe error message before retrying."""
+Only your Discord account is authorized—even the server owner cannot use these commands. `!steam_update` works whether private Palworld mode is on or off. Existing `!server`, `!reboot`, and `!deny` remain separate operator commands. Bob routes these commands before private Palworld and MMF modes, so you do not need to change modes first. You can also ask Bob to restart, check, or cancel a restart for the Palworld server in plain language. Run `!palworld help` to show this guide again. If PowerShell, Steam Cloud, or a save check fails, stop and tell me the exact safe error message before retrying."""
 
 
 def _chunks(text: str, limit: int = MAX_DISCORD_MESSAGE) -> list[str]:

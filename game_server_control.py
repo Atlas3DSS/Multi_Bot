@@ -16,6 +16,32 @@ from typing import Awaitable, Callable
 
 Runner = Callable[[tuple[str, ...], float], Awaitable[tuple[int, str]]]
 
+GAME_SERVER_COMMANDS = frozenset({"!server", "!reboot", "!deny"})
+
+_REBOOT_REQUEST = re.compile(
+    r"(?:(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?"
+    r"(?:please\s+)?)"
+    r"(?:reboot|restart)(?:\s+(?:the|our))?\s+"
+    r"(?:(?:palworld|game)\s+)?server"
+    r"(?:\s+(?:please|now|for\s+me))?"
+)
+_STATUS_REQUESTS = (
+    re.compile(
+        r"(?:please\s+)?(?:check|show|get)(?:\s+me)?(?:\s+the)?\s+"
+        r"(?:(?:palworld|game)\s+)?server(?:\s+status)?"
+    ),
+    re.compile(
+        r"(?:is|how\s+is)(?:\s+the|\s+our)?\s+"
+        r"(?:(?:palworld|game)\s+)?server"
+        r"(?:\s+(?:up|online|ready|running|doing))?"
+    ),
+    re.compile(r"(?:(?:palworld|game)\s+)?server\s+status"),
+)
+_DENY_REQUEST = re.compile(
+    r"(?:please\s+)?(?:cancel|stop|deny)(?:\s+the)?\s+"
+    r"(?:(?:palworld|game|server)\s+)?(?:reboot|restart)"
+)
+
 
 @dataclass(frozen=True)
 class GameServerResult:
@@ -51,6 +77,31 @@ def parse_user_ids(raw: str) -> frozenset[int]:
         if user_id > 0:
             values.add(user_id)
     return frozenset(values)
+
+
+def parse_game_server_command(
+    raw: str | None,
+    *,
+    bot_user_id: int | None = None,
+) -> str | None:
+    """Map an exact command or a narrow natural request to one safe action."""
+    content = str(raw or "")
+    if bot_user_id is not None and bot_user_id > 0:
+        content = re.sub(rf"<@!?{bot_user_id}>", " ", content)
+    normalized = re.sub(r"\s+", " ", content).strip().lower()
+    if normalized in GAME_SERVER_COMMANDS:
+        return normalized
+    if not normalized or len(normalized) > 160:
+        return None
+
+    sentence = normalized.rstrip(" .?!")
+    if _REBOOT_REQUEST.fullmatch(sentence):
+        return "!reboot"
+    if _DENY_REQUEST.fullmatch(sentence):
+        return "!deny"
+    if any(pattern.fullmatch(sentence) for pattern in _STATUS_REQUESTS):
+        return "!server"
+    return None
 
 
 def parse_control_response(raw: str) -> GameServerResult:

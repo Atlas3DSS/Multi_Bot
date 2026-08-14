@@ -112,6 +112,7 @@ class ServiceResult:
 @dataclass(frozen=True)
 class CoordinatorResult:
     status: str
+    code: str = ""
     job_id: str = ""
     count: int = 0
     counts: dict[str, int] | None = None
@@ -145,7 +146,7 @@ def parse_mmf_command(raw_content: str | None, *, bot_user_id: int) -> MMFComman
         return MMFCommand(simple)
 
     match = re.fullmatch(
-        r"(existing|new|bind|share|setup)\s+(.+)", remainder, re.IGNORECASE
+        r"(existing|new|bind|share|setup|group)\s+(.+)", remainder, re.IGNORECASE
     )
     if not match:
         return MMFCommand("invalid")
@@ -744,6 +745,19 @@ class MMFJobStore:
             rows = database.execute(query, parameters).fetchall()
         return {str(row["status"]): int(row["count"]) for row in rows}
 
+    def job_result(self, job_id: str) -> tuple[str, str] | None:
+        """Return only one job's safe state and result code."""
+        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            return None
+        with self._connect() as database:
+            row = database.execute(
+                "SELECT status,result_code FROM jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["status"]), str(row["result_code"])
+
 
 def _is_loopback_service_url(value: str) -> bool:
     try:
@@ -839,12 +853,18 @@ class MMFServiceClient:
             or raw_group_id <= 0
         ):
             return ServiceResult("unavailable", "invalid_response")
-        if job.action == "ensure_item" and status in {
+        if job.action in {"ensure_item", "delete_group"} and status in {
             "completed",
             "already_present",
         } and raw_group_id is None:
             return ServiceResult("unavailable", "invalid_response")
         return ServiceResult(status, code, raw_group_id)
+
+    def execute_sync(self, job: MMFJob) -> ServiceResult:
+        """Execute one validated job without exposing the executor transport."""
+        if not self.configured:
+            return ServiceResult("unavailable", "not_configured")
+        return self._execute_sync(job)
 
     async def execute(self, job: MMFJob) -> ServiceResult:
         if not self.configured:
@@ -888,7 +908,14 @@ class MMFCoordinatorClient:
         )
 
     def _post_sync(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-        if path not in {"/v1/item", "/v1/contact", "/v1/status", "/v1/retry"}:
+        if path not in {
+            "/v1/item",
+            "/v1/contact",
+            "/v1/status",
+            "/v1/retry",
+            "/v1/delete",
+            "/v1/job",
+        }:
             return None
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         request = Request(
@@ -902,7 +929,8 @@ class MMFCoordinatorClient:
             },
         )
         try:
-            with urlopen(request, timeout=15) as response:
+            timeout = 120 if path == "/v1/delete" else 15
+            with urlopen(request, timeout=timeout) as response:
                 raw = response.read(SERVICE_RESPONSE_LIMIT + 1)
                 status_code = response.status
         except HTTPError as exc:
@@ -991,6 +1019,72 @@ class MMFCoordinatorClient:
         } or not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
             return CoordinatorResult("unavailable")
         return CoordinatorResult(status, job_id=job_id)
+
+    async def delete_group(
+        self,
+        *,
+        operation_id: int,
+        parent_group_id: int,
+        group_name: str,
+        created_by: int,
+    ) -> CoordinatorResult:
+        """Back up and delete one human-named child through the private executor."""
+        if not self.configured:
+            return CoordinatorResult("unavailable")
+        value = await asyncio.to_thread(
+            self._post_sync,
+            "/v1/delete",
+            {
+                "operation_id": operation_id,
+                "parent_group_id": parent_group_id,
+                "group_name": group_name,
+                "created_by": created_by,
+            },
+        )
+        if value is None or set(value) != {"status", "code"}:
+            return CoordinatorResult("unavailable")
+        status = value.get("status")
+        code = value.get("code")
+        if (
+            status not in SERVICE_RESULTS
+            or not isinstance(code, str)
+            or not re.fullmatch(r"(?:|[a-z][a-z0-9_]{0,63})", code)
+        ):
+            return CoordinatorResult("unavailable")
+        return CoordinatorResult(status, code=code)
+
+    async def job_result(
+        self, *, job_id: str, created_by: int
+    ) -> CoordinatorResult:
+        """Fetch one safe queue result without exposing job inputs."""
+        if not self.configured:
+            return CoordinatorResult("unavailable")
+        value = await asyncio.to_thread(
+            self._post_sync,
+            "/v1/job",
+            {"job_id": job_id, "created_by": created_by},
+        )
+        if value is None or set(value) != {"status", "code"}:
+            return CoordinatorResult("unavailable")
+        status = value.get("status")
+        code = value.get("code")
+        if (
+            status
+            not in {
+                "waiting_binding",
+                "queued",
+                "running",
+                "retry",
+                "completed",
+                "manual_required",
+                "failed",
+                "not_found",
+            }
+            or not isinstance(code, str)
+            or not re.fullmatch(r"(?:|[a-z][a-z0-9_]{0,63})", code)
+        ):
+            return CoordinatorResult("unavailable")
+        return CoordinatorResult(status, code=code)
 
     async def status(self, *, campaign_id: int, created_by: int) -> CoordinatorResult:
         if not self.configured:

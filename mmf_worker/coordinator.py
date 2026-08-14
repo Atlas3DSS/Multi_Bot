@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -22,6 +23,7 @@ from typing import Any
 from mmf_user_groups import (
     ARC_DISCORD_ID,
     MMFDispatcher,
+    MMFJob,
     MMFJobStore,
     MMFServiceClient,
     normalize_email,
@@ -59,6 +61,10 @@ CONTACT_FIELDS = frozenset(
 )
 CAMPAIGN_FIELDS = frozenset({"campaign_id", "created_by"})
 RETRY_FIELDS = frozenset({"created_by"})
+JOB_FIELDS = frozenset({"job_id", "created_by"})
+DELETE_FIELDS = frozenset(
+    {"operation_id", "parent_group_id", "group_name", "created_by"}
+)
 
 
 def _positive_int(value: object) -> int:
@@ -197,6 +203,63 @@ class CoordinatorBackend:
         self.wake_event.set()
         return {"status": "ok", "count": count}
 
+    def job_result(self, raw: object) -> dict[str, Any]:
+        value = _exact_dict(raw, JOB_FIELDS)
+        if _positive_int(value["created_by"]) != ARC_DISCORD_ID:
+            raise ValueError("validation_failed")
+        job_id = value.get("job_id")
+        if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            raise ValueError("validation_failed")
+        result = self.store.job_result(job_id)
+        if result is None:
+            return {"status": "not_found", "code": ""}
+        status, code = result
+        return {"status": status, "code": code}
+
+    def delete_group(
+        self,
+        raw: object,
+        *,
+        executor: MMFServiceClient,
+        lock: threading.Lock,
+    ) -> dict[str, Any]:
+        """Run one idempotent child-scoped backup and deletion synchronously."""
+        value = _exact_dict(raw, DELETE_FIELDS)
+        operation_id = _positive_int(value["operation_id"])
+        parent, creator = self._authorization(
+            value["parent_group_id"], value["created_by"]
+        )
+        group_name = normalize_group_name(value["group_name"])
+        if group_name is None:
+            raise ValueError("validation_failed")
+        material = (
+            f"mmf-delete-v1\0{operation_id}\0{parent}\0"
+            f"{group_name.casefold()}\0{creator}"
+        ).encode("utf-8")
+        job = MMFJob(
+            job_id=hashlib.sha256(material).hexdigest()[:32],
+            action="delete_group",
+            campaign_id=operation_id,
+            parent_group_id=parent,
+            group_id=None,
+            group_name=group_name,
+            source_ref=None,
+            object_ref=None,
+            email=None,
+            mmf_username=None,
+            discord_user_id=None,
+            notify=False,
+            created_by=creator,
+            attempt_count=0,
+        )
+        if not lock.acquire(blocking=False):
+            return {"status": "busy", "code": "busy"}
+        try:
+            result = executor.execute_sync(job)
+        finally:
+            lock.release()
+        return {"status": result.status, "code": result.code}
+
 
 class CoordinatorRunner:
     def __init__(self, *, backend: CoordinatorBackend, dispatcher: MMFDispatcher):
@@ -244,11 +307,14 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
         token: str,
         backend: CoordinatorBackend,
         executor_configured: bool,
+        executor_client: MMFServiceClient | None = None,
     ):
         super().__init__(address, handler)
         self.token = token
         self.backend = backend
         self.executor_configured = executor_configured
+        self.executor_client = executor_client
+        self.maintenance_lock = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -306,6 +372,17 @@ class Handler(BaseHTTPRequestHandler):
                 )
             elif self.path == "/v1/retry":
                 result = self.server.backend.retry(payload)
+            elif self.path == "/v1/delete":
+                if self.server.executor_client is None:
+                    self._send(503, {"status": "unavailable", "code": "not_configured"})
+                    return
+                result = self.server.backend.delete_group(
+                    payload,
+                    executor=self.server.executor_client,
+                    lock=self.server.maintenance_lock,
+                )
+            elif self.path == "/v1/job":
+                result = self.server.backend.job_result(payload)
             else:
                 self._send(404, {"status": "not_found"})
                 return
@@ -350,6 +427,7 @@ def main() -> int:
         token=coordinator_token,
         backend=backend,
         executor_configured=client.configured,
+        executor_client=client,
     )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     runner.start()

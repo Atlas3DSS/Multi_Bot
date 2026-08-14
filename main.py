@@ -26,6 +26,7 @@ from contextlib import suppress
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # Third-party imports
 import aiofiles
@@ -59,6 +60,7 @@ from game_server_control import (
     GameServerController,
     StabilityWatchStatus,
     discord_response,
+    parse_game_server_command,
 )
 from research_run_control import (
     ResearchRunController,
@@ -68,7 +70,12 @@ from worker_tax_intake import TEMPORARILY_UNAVAILABLE, WorkerTaxIntakeBridge
 from bobbler_intake import BobblerIntake
 from vera_rubin_bridge import VeraRubinBridge
 from palworld_arc_link import PalworldArcLink
-from mmf_acceptance_session import MMFAcceptanceSession
+from arc_bob_router import (
+    ATLAS_PARENT_NAME,
+    ArcBobRouter,
+    ArcPlan,
+    ArcToolResult,
+)
 from mmf_user_groups import (
     ARC_DISCORD_ID as MMF_ARC_DISCORD_ID,
     MMFCoordinatorClient,
@@ -76,11 +83,13 @@ from mmf_user_groups import (
     parse_mmf_command,
     parse_source_setup_argument as parse_mmf_source_setup_argument,
     parse_setup_argument as parse_mmf_setup_argument,
+    normalize_group_name as normalize_mmf_group_name,
     normalize_object_ref as normalize_mmf_object_ref,
     normalize_source_ref as normalize_mmf_source_ref,
     normalize_email as normalize_mmf_email,
     normalize_username as normalize_mmf_username,
 )
+from one_shot_downloads import OneShotDownloadStore
 from utils.http import SharedHTTPClient, fetch_messages as utils_fetch_messages, download_file
 from utils.common import split_message, prevent_discord_embeds, format_history, build_user_map
 from utils.message_db import get_message_db
@@ -117,6 +126,17 @@ RESEARCH_RUN_COMMAND_MESSAGE_IDS: set[int] = set()
 MMF_PARENT_GROUP_ID = 40725
 MMF_COMMAND_LOCK = asyncio.Lock()
 MMF_COMMAND_MESSAGE_IDS: set[int] = set()
+
+
+class MessageContentProxy:
+    """Expose one deterministic command while preserving Discord message metadata."""
+
+    def __init__(self, message: Any, content: str):
+        self._message = message
+        self.content = content
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._message, name)
 
 BOB_ANNOUNCEMENT_CHANNEL_ID = 772954142075387914
 BOB_ANNOUNCER_USER_ID = 373957009617453057
@@ -379,14 +399,14 @@ class MultiBot(discord.Client):
         # RUBIN_BRIDGE_INTEGRATION_V1: exact-channel transport; Grok remains elsewhere.
         if self.name == "Tommy":
             self.vera_rubin_bridge = VeraRubinBridge(logger)
+            self.one_shot_download_store = OneShotDownloadStore.from_environment()
+            self.one_shot_download_watch_task: asyncio.Task | None = None
 
         if self.name == "Bob":
+            self.arc_bob_router = ArcBobRouter.from_environment(logger)
             self.palworld_arc_link = PalworldArcLink.from_environment(
                 logger,
                 game_server_controller=GAME_SERVER_CONTROLLER,
-            )
-            self.mmf_acceptance_session = MMFAcceptanceSession.from_environment(
-                logger
             )
             self.bobbler_intake = BobblerIntake.from_environment(logger)
             self.worker_tax_intake = WorkerTaxIntakeBridge.from_environment(logger)
@@ -1417,6 +1437,17 @@ class MultiBot(discord.Client):
         logger.info(f"{self.name} bot is ready and connected to Discord!")
         if self.name == "Tommy":
             await self.vera_rubin_bridge.start(self)
+            if (
+                self.one_shot_download_store is not None
+                and (
+                    self.one_shot_download_watch_task is None
+                    or self.one_shot_download_watch_task.done()
+                )
+            ):
+                self.one_shot_download_watch_task = asyncio.create_task(
+                    self._one_shot_download_watch_loop(),
+                    name="tommy-one-shot-download-watch",
+                )
         if self.name == "Bob":
             await self.palworld_arc_link.start(self)
         if self.name == "Bob" and self.worker_tax_intake.enabled:
@@ -1437,6 +1468,39 @@ class MultiBot(discord.Client):
                 self._stability_watch_loop(),
                 name="bob-palworld-stability-watch",
             )
+
+    async def _one_shot_download_watch_loop(self) -> None:
+        """Deliver one-shot link notices through Tommy without an LLM call."""
+        store = self.one_shot_download_store
+        if store is None:
+            return
+        while not self.is_closed():
+            notice = None
+            try:
+                notice = await asyncio.to_thread(store.claim_notice)
+                if notice is None:
+                    await asyncio.sleep(5)
+                    continue
+                user = self.get_user(notice.recipient_id)
+                if user is None:
+                    user = await self.fetch_user(notice.recipient_id)
+                await user.send(
+                    notice.message,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                await asyncio.to_thread(store.finish_notice, notice, sent=True)
+                logger.info(
+                    "Tommy delivered a %s one-shot notice to user %s.",
+                    notice.kind,
+                    notice.recipient_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if notice is not None:
+                    await asyncio.to_thread(store.finish_notice, notice, sent=False)
+                logger.warning("Tommy could not deliver a one-shot download notice.")
+                await asyncio.sleep(5)
 
     async def _send_arc_stability_dm(self, content: str) -> bool:
         """Send one operational DM without routing it through an LLM or history."""
@@ -2051,8 +2115,7 @@ class MultiBot(discord.Client):
 
     @staticmethod
     def _campaign_label(campaign: dict) -> str:
-        model_name = campaign.get("model_name") or "unnamed campaign"
-        return f"{model_name} (`{campaign['message_id']}`)"
+        return str(campaign.get("model_name") or "unnamed campaign")
 
     async def _end_campaign(self, campaign: dict, operator_id: int) -> None:
         ended_at = datetime.now(timezone.utc).isoformat()
@@ -2067,6 +2130,346 @@ class MultiBot(discord.Client):
                 "ended_by": str(operator_id),
             },
         )
+
+    @staticmethod
+    async def _arc_update_status(status_message: Any, channel: Any, text: str) -> None:
+        try:
+            await status_message.edit(content=text)
+        except discord.HTTPException:
+            await channel.send(
+                text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+    async def _arc_wait_for_mmf_item(
+        self,
+        *,
+        job_id: str,
+        status_message: Any,
+        channel: Any,
+        group_name: str,
+        item_ref: str,
+    ) -> ArcToolResult:
+        terminal = {"completed", "manual_required", "failed", "not_found"}
+        result = None
+        for _ in range(45):
+            result = await self.mmf_coordinator.job_result(
+                job_id=job_id,
+                created_by=MMF_ARC_DISCORD_ID,
+            )
+            if result.status in terminal or result.status == "unavailable":
+                break
+            await asyncio.sleep(2)
+        if result is not None and result.status == "completed":
+            text = (
+                f"Done. **{item_ref}** is shared through child group "
+                f"**{group_name}**, and the child relationship was verified."
+            )
+            status = "completed"
+        elif result is not None and result.status == "manual_required":
+            explanations = {
+                "auth_required": "MyMiniFactory needs its private browser sign-in refreshed.",
+                "ambiguous": "More than one exact match exists.",
+                "not_found": "I could not find one exact Box or MyMiniFactory match.",
+                "source_ambiguous": "More than one exact Box match exists.",
+                "source_not_found": "I could not find that exact Box item.",
+                "endpoint_changed": "MyMiniFactory changed or rejected the derived route.",
+            }
+            detail = explanations.get(
+                result.code,
+                "The executor stopped because it could not verify the exact target.",
+            )
+            text = f"I did not change **{group_name}**. {detail}"
+            status = "manual_required"
+        elif result is not None and result.status == "failed":
+            text = (
+                f"I could not safely complete **{item_ref}** for **{group_name}**. "
+                "The bounded retries ended without an unverified change."
+            )
+            status = "failed"
+        else:
+            text = (
+                f"**{item_ref}** is safely queued for **{group_name}**. The private "
+                "executor has not returned a verified final result yet."
+            )
+            status = "queued"
+        await self._arc_update_status(status_message, channel, text)
+        return ArcToolResult(status, remember_group=True)
+
+    async def execute_arc_tool(self, message: Any, plan: ArcPlan) -> ArcToolResult:
+        """Execute one already-validated Arc plan through existing private tools."""
+        action = plan.action
+        palworld_commands = {
+            "palworld_restart": "!reboot",
+            "palworld_status": "!server",
+            "palworld_cancel_restart": "!deny",
+            "palworld_transfer": "!transfer",
+            "palworld_sync": "!sync",
+            "palworld_packages": "!packages",
+            "palworld_steam_update": "!steam_update",
+            "palworld_toggle": "!palworld",
+            "palworld_help": "!palworld help",
+        }
+        if action in palworld_commands:
+            proxy = MessageContentProxy(message, palworld_commands[action])
+            if action in {
+                "palworld_restart",
+                "palworld_status",
+                "palworld_cancel_restart",
+            }:
+                handled = await self.handle_game_server_command(proxy)
+            else:
+                handled = await self.palworld_arc_link.handle_message(
+                    proxy,
+                    bot_user_id=self.user.id,
+                )
+            return ArcToolResult("handled" if handled else "unavailable")
+
+        if action == "mmf_item":
+            group_name = plan.group_name or ""
+            item_ref = plan.item_ref or ""
+            source_ref = item_ref
+            object_ref = None
+            if item_ref.startswith("https://"):
+                parsed = urlsplit(item_ref)
+                if parsed.hostname in {"myminifactory.com", "www.myminifactory.com"}:
+                    object_ref = normalize_mmf_object_ref(item_ref)
+                    source_ref = None
+            if (source_ref is not None and normalize_mmf_source_ref(source_ref) is None) or (
+                object_ref is None and source_ref is None
+            ):
+                await message.channel.send(
+                    "I need one exact Box file/folder name, Box item link, or MyMiniFactory item link.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult("rejected")
+            campaign = self.get_most_recent_campaign(active_only=True)
+            if campaign is None:
+                campaign = self.get_most_recent_campaign()
+            status_message = await message.channel.send(
+                f"Adding **{item_ref}** to child group **{group_name}** and verifying the result…",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            result = await self.mmf_coordinator.submit_item(
+                campaign_id=(campaign["message_id"] if campaign else message.id),
+                parent_group_id=MMF_PARENT_GROUP_ID,
+                group_id=None,
+                group_name=group_name,
+                source_ref=source_ref,
+                object_ref=object_ref,
+                created_by=message.author.id,
+            )
+            if result.status not in {"queued", "already_known"}:
+                await self._arc_update_status(
+                    status_message,
+                    message.channel,
+                    f"The private MMF coordinator is unavailable. **{group_name}** was not changed.",
+                )
+                return ArcToolResult("unavailable")
+            return await self._arc_wait_for_mmf_item(
+                job_id=result.job_id,
+                status_message=status_message,
+                channel=message.channel,
+                group_name=group_name,
+                item_ref=item_ref,
+            )
+
+        if action == "mmf_delete":
+            group_name = plan.group_name or ""
+            status_message = await message.channel.send(
+                f"Backing up only **{group_name}** and its descendants, then verifying the exact child before deletion…",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            result = await self.mmf_coordinator.delete_group(
+                operation_id=message.id,
+                parent_group_id=MMF_PARENT_GROUP_ID,
+                group_name=group_name,
+                created_by=message.author.id,
+            )
+            if result.status == "completed":
+                text = (
+                    f"Done. **{group_name}** was backed up within its own subtree, "
+                    f"deleted, and **{ATLAS_PARENT_NAME}** remains intact."
+                )
+                status = "completed"
+            elif result.code.startswith("backup_created_"):
+                text = (
+                    f"The scoped backup of **{group_name}** is complete and verified. "
+                    "MyMiniFactory rejected or failed the delete, so the child group remains. "
+                    "No other group was changed."
+                )
+                status = "blocked_after_backup"
+            elif result.status == "not_found":
+                text = (
+                    f"I could not find one child group named **{group_name}** beneath "
+                    f"**{ATLAS_PARENT_NAME}**. Nothing was changed."
+                )
+                status = "not_found"
+            elif result.status == "ambiguous":
+                text = (
+                    f"More than one child matched **{group_name}**. I stopped before "
+                    "the backup or deletion."
+                )
+                status = "ambiguous"
+            elif result.status == "auth_required":
+                text = (
+                    "MyMiniFactory needs its private browser sign-in refreshed. "
+                    "No backup or deletion was claimed."
+                )
+                status = "auth_required"
+            elif result.status == "busy":
+                text = "Another MMF change is active. Nothing was deleted; try again shortly."
+                status = "busy"
+            else:
+                text = (
+                    f"I could not verify the private MMF deletion path. **{group_name}** "
+                    "was not claimed as deleted."
+                )
+                status = "unavailable"
+            await self._arc_update_status(status_message, message.channel, text)
+            return ArcToolResult(
+                status,
+                remember_group=(status == "blocked_after_backup"),
+            )
+
+        if action in {"mmf_status", "mmf_retry"}:
+            if action == "mmf_retry":
+                result = await self.mmf_coordinator.retry(
+                    created_by=message.author.id
+                )
+                if result.status != "ok":
+                    text = "The private MMF coordinator is unavailable. Nothing was retried."
+                    status = "unavailable"
+                else:
+                    text = (
+                        f"Queued {result.count} MMF request"
+                        f"{'s' if result.count != 1 else ''} for a safe retry."
+                    )
+                    status = "completed"
+                await message.channel.send(
+                    text,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult(status)
+            campaign = self.get_most_recent_campaign(active_only=True)
+            if campaign is None:
+                campaign = self.get_most_recent_campaign()
+            campaign_id = campaign["message_id"] if campaign else message.id
+            result = await self.mmf_coordinator.status(
+                campaign_id=campaign_id,
+                created_by=message.author.id,
+            )
+            if result.status != "ok":
+                text = "The private MMF coordinator is unavailable."
+                status = "unavailable"
+            else:
+                counts = result.counts or {}
+                queue = (
+                    ", ".join(
+                        f"{name.replace('_', ' ')}: {count}"
+                        for name, count in sorted(counts.items())
+                    )
+                    or "empty"
+                )
+                campaign_name = self._campaign_label(campaign) if campaign else "standalone work"
+                binding = "linked to a child group" if result.group_id else "not linked yet"
+                executor = "ready" if result.executor_configured else "not ready"
+                text = (
+                    f"MMF status for **{campaign_name}**: queue {queue}; {binding}; "
+                    f"private executor {executor}."
+                )
+                status = "completed"
+            await message.channel.send(
+                text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return ArcToolResult(status)
+
+        if action == "campaign_status":
+            proxy = MessageContentProxy(message, "!campaign status")
+            handled = await self.handle_campaign_admin_command(proxy)
+            return ArcToolResult("completed" if handled else "unavailable")
+
+        if action == "campaign_start":
+            source = await self._resolve_campaign_source_message(
+                message,
+                plan.message_ref or "",
+            )
+            if source is None or source.channel.id != self.announcement_channel_id:
+                await message.channel.send(
+                    "I could not verify that giveaway post in Arc's announcement channel. Paste its Discord message link.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult("not_found")
+            campaign = await self.register_announcement_campaign(
+                source,
+                started_by_user_id=message.author.id,
+            )
+            await message.channel.send(
+                f"Campaign **{self._campaign_label(campaign)}** is active. New reactions will receive Bob's DM.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return ArcToolResult("completed")
+
+        if action == "campaign_end":
+            active = [
+                campaign
+                for campaign in self.campaigns.values()
+                if campaign_is_active(campaign)
+            ]
+            if plan.all_campaigns or (plan.campaign_name or "").casefold() in {
+                "all",
+                "all campaigns",
+            }:
+                for campaign in active:
+                    await self._end_campaign(campaign, message.author.id)
+                if active:
+                    await self.persist_campaign_registry()
+                await message.channel.send(
+                    f"Ended {len(active)} active campaign{'s' if len(active) != 1 else ''}.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult("completed")
+            target = (plan.campaign_name or "").casefold()
+            exact = [
+                campaign
+                for campaign in active
+                if self._campaign_label(campaign).casefold() == target
+            ]
+            matches = exact or [
+                campaign
+                for campaign in active
+                if target in self._campaign_label(campaign).casefold()
+            ]
+            if len(matches) != 1:
+                names = ", ".join(f"**{self._campaign_label(item)}**" for item in active)
+                text = (
+                    "I could not find one active campaign with that name."
+                    + (f" Active campaigns: {names}." if names else " There are no active campaigns.")
+                )
+                await message.channel.send(
+                    text,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return ArcToolResult("ambiguous" if matches else "not_found")
+            await self._end_campaign(matches[0], message.author.id)
+            await self.persist_campaign_registry()
+            await message.channel.send(
+                f"Campaign **{self._campaign_label(matches[0])}** is ended. New reactions will be ignored.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return ArcToolResult("completed")
+
+        if action == "campaign_publish":
+            proxy = MessageContentProxy(message, f"!campaign link {plan.item_ref}")
+            handled = await self.handle_campaign_admin_command(proxy)
+            return ArcToolResult("completed" if handled else "unavailable")
+
+        await message.channel.send(
+            "That Arc tool action is not available. Nothing was changed.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return ArcToolResult("unavailable")
 
     async def handle_mmf_admin_command(self, message) -> bool:
         """Queue Arc-only MMF subgroup work before Bob's general Discord flow."""
@@ -2100,24 +2503,22 @@ class MultiBot(discord.Client):
             campaign = self._campaign_from_target(message, "", active_only=False)
         campaign_id = campaign["message_id"] if campaign else message.id
         campaign_label = (
-            self._campaign_label(campaign) if campaign else f"standalone job `{message.id}`"
+            self._campaign_label(campaign) if campaign else "standalone work"
         )
 
         if command.action == "help":
             await message.channel.send(
                 "Arc-only MMF controls:\n"
-                "• `!mmf setup \"Box folder/file name or item URL\"` finds the "
-                "Box item, creates/reuses its child subgroup under `40725`, and "
+                "• `!mmf group \"Child Group Name\" | \"Box item\"` creates or "
+                "reuses the named child and shares the exact matching item.\n"
+                "• `!mmf setup \"Box folder/file name or item URL\"` uses the "
+                "Box item's name for the child group and "
                 "shares the exact matching MMF object. `new` is an alias.\n"
-                "• `!mmf existing <subgroup URL/ID> | \"Box item\"` shares a "
-                "Box-matched object into an existing child subgroup.\n"
-                "• `!mmf share <subgroup URL/ID> | <MMF object title/ID>` is the "
-                "explicit fallback when Box and MMF names differ.\n"
                 "• `!mmf status` shows the queue and binding; `!mmf retry` retries "
                 "manual/failed work after the underlying issue is fixed.\n"
                 "Reply to a tracked announcement to target it; otherwise Bob uses "
                 "the newest active campaign, then the newest tracked campaign. "
-                "The parent group `40725` can never receive users directly."
+                f"**{ATLAS_PARENT_NAME}** can never receive items or users directly."
             )
             return True
 
@@ -2137,13 +2538,13 @@ class MultiBot(discord.Client):
                 if summary
                 else "empty"
             )
-            binding_text = result.canonical_url or "not linked"
+            binding_text = "linked to a child group" if result.group_id else "not linked"
             executor_text = (
                 "configured" if result.executor_configured else "not configured"
             )
             await message.channel.send(
-                f"MMF status for {campaign_label}: queue {queue_text}; subgroup "
-                f"{binding_text}; local executor {executor_text}."
+                f"MMF status for {campaign_label}: queue {queue_text}; {binding_text}; "
+                f"local executor {executor_text}."
             )
             return True
 
@@ -2171,7 +2572,34 @@ class MultiBot(discord.Client):
         group_name = None
         source_ref = None
         object_ref = None
-        if command.action in {"new", "setup"}:
+        if command.action == "group":
+            if "|" not in command.argument:
+                await message.channel.send(
+                    "Give me the child group name, then `|`, then the exact Box item. "
+                    "No MMF change was queued."
+                )
+                return True
+            raw_group_name, raw_source_ref = command.argument.split("|", 1)
+            group_name = normalize_mmf_group_name(raw_group_name)
+            source_ref = normalize_mmf_source_ref(raw_source_ref)
+            if group_name is None or source_ref is None:
+                await message.channel.send(
+                    "I need one valid child group name and one exact Box item. "
+                    "No MMF change was queued."
+                )
+                return True
+            if group_name.casefold() in {
+                "atlas coin network",
+                "giveaway atlas coin network",
+                "main group",
+                "group of groups",
+            }:
+                await message.channel.send(
+                    f"Blocked: **{ATLAS_PARENT_NAME}** is the parent group of groups. "
+                    "Give me a child group name."
+                )
+                return True
+        elif command.action in {"new", "setup"}:
             source_ref = normalize_mmf_source_ref(command.argument)
             if source_ref is None:
                 await message.channel.send(
@@ -2183,8 +2611,8 @@ class MultiBot(discord.Client):
             parsed = parse_mmf_source_setup_argument(command.argument)
             if parsed is None:
                 await message.channel.send(
-                    "Use `!mmf existing <subgroup URL/ID> | <Box item>`. No MMF "
-                    "change was queued."
+                    "Use `!mmf group \"Child Group Name\" | \"Box item\"`. "
+                    "No MMF change was queued."
                 )
                 return True
             group, source_ref = parsed
@@ -2193,8 +2621,9 @@ class MultiBot(discord.Client):
             parsed = parse_mmf_setup_argument(command.argument)
             if parsed is None:
                 await message.channel.send(
-                    "Use `!mmf share <subgroup URL/ID> | <MMF object title/ID>`. "
-                    "No MMF change was queued."
+                    "Use the child group's human name with `!mmf group`, or tell "
+                    "Bob the child name and item in plain language. No MMF change "
+                    "was queued."
                 )
                 return True
             group, object_ref = parsed
@@ -2205,8 +2634,8 @@ class MultiBot(discord.Client):
 
         if group_id == MMF_PARENT_GROUP_ID:
             await message.channel.send(
-                "Blocked: `40725` is the parent group-of-groups and can never be a "
-                "direct item/user target. No MMF change was queued."
+                f"Blocked: **{ATLAS_PARENT_NAME}** is the parent group of groups and "
+                "can never be a direct item or user target. No MMF change was queued."
             )
             return True
         result = await coordinator.submit_item(
@@ -2223,12 +2652,11 @@ class MultiBot(discord.Client):
                 "The Devbox MMF coordinator is unavailable; no MMF change was queued."
             )
             return True
-        job_id = result.job_id
         state = "queued" if result.status == "queued" else "already queued/completed"
         await message.channel.send(
-            f"MMF job `{job_id[:12]}` is {state} for {campaign_label}. Bob will "
-            "validate the child link before any change and will never target `40725` "
-            "directly."
+            f"The MMF request is {state} for {campaign_label}. Bob will validate "
+            f"the child link before any change and will never target "
+            f"**{ATLAS_PARENT_NAME}** directly."
         )
         return True
 
@@ -2271,7 +2699,7 @@ class MultiBot(discord.Client):
                 "Bob also attaches the link to it.\n"
                 "• `!campaign files` lists that campaign's attached links.\n"
                 "• `!campaign end` (alias: `stop`) ends the newest active "
-                "campaign; reply to one or provide its message link/ID to target "
+                "campaign; reply to one or provide its message link to target "
                 "it; `!campaign end all` ends every active campaign.\n"
                 "• `!campaign csv` exports the newest campaign.\n"
                 "Ending stops new reaction DMs but keeps already-shared links "
@@ -2320,7 +2748,7 @@ class MultiBot(discord.Client):
                 await message.channel.send(
                     f"{message.author.mention} reply to an announcement with "
                     "`!campaign start`, or include that announcement's Discord "
-                    "message link or ID."
+                    "message link."
                 )
                 return True
             campaign = await self.register_announcement_campaign(
@@ -2358,7 +2786,7 @@ class MultiBot(discord.Client):
             if campaign is None:
                 await message.channel.send(
                     f"{message.author.mention} I couldn't find an active campaign "
-                    "for that target. Use `!campaign status` to check IDs."
+                    "with that name or post. Use `!campaign status` to check names."
                 )
                 return True
             await self._end_campaign(campaign, message.author.id)
@@ -2490,11 +2918,11 @@ class MultiBot(discord.Client):
 
     async def handle_game_server_command(self, message) -> bool:
         """Let the configured operator safely check or start the game server."""
-        raw_content = (message.content or "").strip()
-        for pattern in (f"<@{self.user.id}>", f"<@!{self.user.id}>"):
-            raw_content = raw_content.replace(pattern, " ")
-        normalized = re.sub(r"\s+", " ", raw_content).strip().lower()
-        if normalized not in {"!server", "!reboot", "!deny"}:
+        normalized = parse_game_server_command(
+            message.content,
+            bot_user_id=self.user.id,
+        )
+        if normalized is None:
             return False
         if normalized in {"!reboot", "!deny"} and self.name != "Bob":
             return False
@@ -3368,29 +3796,47 @@ class MultiBot(discord.Client):
         if self.name == "Tommy":
             if await self.vera_rubin_bridge.handle_message(self, message):
                 return
-        # Arc's private Palworld boundary is the first Bob route. When its mode
-        # is active, nothing below may log, persist, inspect, or reinterpret the
-        # DM. Deterministic commands also use this boundary while mode is off.
+        # Arc's authorized server requests must remain available while a private
+        # task boundary is active. This parser recognizes only three constrained
+        # actions and does not store or log the DM.
+        bob_operator_context = (
+            self.name == "Bob"
+            and (
+                isinstance(message.channel, discord.DMChannel)
+                or self.user.mentioned_in(message)
+            )
+        )
+        if (
+            bob_operator_context
+            and GAME_SERVER_CONTROLLER.is_authorized(user_id)
+            and await self.handle_game_server_command(message)
+        ):
+            return
+        # Arc's first-class tool route recognizes bounded operational requests
+        # before any private mode or normal Bob history path. It stores only
+        # structured pending fields and never stores the free-form DM.
+        if self.name == "Bob":
+            if await self.arc_bob_router.handle_message(
+                self,
+                message,
+                bot_user_id=self.user.id,
+            ):
+                return
+        # Exact Arc MMF and campaign commands use the same first-class boundary.
+        # They must remain usable even when private Palworld chat mode is on.
+        if self.name == "Bob":
+            if await self.handle_mmf_admin_command(message):
+                return
+        if bob_operator_context and user_id in CAMPAIGN_OPERATOR_IDS:
+            if await self.handle_campaign_admin_command(message):
+                return
+        # Palworld mode remains a hard private boundary for any Arc DM that the
+        # first-class tool route did not already execute.
         if self.name == "Bob":
             if await self.palworld_arc_link.handle_message(
                 message,
                 bot_user_id=self.user.id,
             ):
-                return
-        # Arc's temporary MMF acceptance session consumes all other Arc DMs
-        # before Bob's history, attachment, campaign, tax, or LLM routes. Exact
-        # MMF commands pass through to the deterministic handler below.
-        if self.name == "Bob":
-            if await self.mmf_acceptance_session.handle_message(
-                message,
-                bot_user_id=self.user.id,
-            ):
-                return
-        # Arc's exact MMF commands are handled before Bob's general history,
-        # attachment, tax, or LLM routes. Palworld mode remains the higher-priority
-        # private boundary and intentionally captures Arc's DM while enabled.
-        if self.name == "Bob":
-            if await self.handle_mmf_admin_command(message):
                 return
         # Bobbler is an exact, staff-only priority route. Keep it ahead of the
         # tax privacy quarantine, message DB, previews, downloads, and LLMs.
@@ -3401,23 +3847,6 @@ class MultiBot(discord.Client):
                 allowed_user_ids=self.allowed_users,
             ):
                 return
-        # A deliberately tiny set of immutable-ID operator commands must remain
-        # usable even when an operator is enrolled in the worker-tax quarantine.
-        # Do not log or persist these DMs before the privacy boundary below.
-        bob_operator_context = (
-            self.name == "Bob"
-            and (
-                isinstance(message.channel, discord.DMChannel)
-                or self.user.mentioned_in(message)
-            )
-        )
-        if bob_operator_context:
-            if user_id in CAMPAIGN_OPERATOR_IDS:
-                if await self.handle_campaign_admin_command(message):
-                    return
-            if GAME_SERVER_CONTROLLER.is_authorized(user_id):
-                if await self.handle_game_server_command(message):
-                    return
         # This privacy boundary must remain ahead of the general message DB,
         # preview logging, history retrieval, attachment handling, and LLM path.
         if (
@@ -4559,6 +4988,11 @@ class MultiBot(discord.Client):
         """Clean up any active response tasks on shutdown."""
         if self.name == "Tommy":
             await self.vera_rubin_bridge.stop()
+            if self.one_shot_download_watch_task is not None:
+                self.one_shot_download_watch_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.one_shot_download_watch_task
+                self.one_shot_download_watch_task = None
         if self.active_response_tasks:
             logger.info(f"Cleaning up {len(self.active_response_tasks)} active response tasks for {self.name}")
             for message_id, task in self.active_response_tasks.items():

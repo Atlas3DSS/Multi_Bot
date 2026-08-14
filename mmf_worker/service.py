@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -20,6 +21,7 @@ from typing import Any, Callable
 
 from .box_source import BoxSourceError, BoxSourceResolver
 from .mmf_api import MMFAPI, MMFAPIError, cdp_auth_provider
+from .scoped_delete import ScopedDeleteError, backup_and_delete_child
 
 
 ARC_DISCORD_ID = 373957009617453057
@@ -114,7 +116,7 @@ def validate_job(value: object, *, configured_parent_group_id: int) -> JobReques
     if not isinstance(raw_job_id, str) or not JOB_ID_PATTERN.fullmatch(raw_job_id):
         raise MMFAPIError("validation_failed")
     action = value["action"]
-    if action not in {"ensure_item", "add_member"}:
+    if action not in {"ensure_item", "add_member", "delete_group"}:
         raise MMFAPIError("validation_failed")
     campaign_id = positive_int(value["campaign_id"])
     parent_group_id = positive_int(value["parent_group_id"])
@@ -162,7 +164,7 @@ def validate_job(value: object, *, configured_parent_group_id: int) -> JobReques
             or notify
         ):
             raise MMFAPIError("validation_failed")
-    else:
+    elif action == "add_member":
         if (
             group_id is None
             or group_name is not None
@@ -173,6 +175,25 @@ def validate_job(value: object, *, configured_parent_group_id: int) -> JobReques
             or not notify
         ):
             raise MMFAPIError("validation_failed")
+    else:
+        if (
+            group_id is not None
+            or not group_name
+            or source_ref is not None
+            or object_ref is not None
+            or email is not None
+            or mmf_username is not None
+            or discord_user_id is not None
+            or notify
+        ):
+            raise MMFAPIError("validation_failed")
+        normalized_group_name = re.sub(r"\s+", " ", group_name).strip()
+        if (
+            not 1 <= len(normalized_group_name) <= 120
+            or any(ord(char) < 32 for char in normalized_group_name)
+        ):
+            raise MMFAPIError("validation_failed")
+        group_name = normalized_group_name
 
     digest = hashlib.sha256(canonical_request(value)).hexdigest()
     return JobRequest(
@@ -203,7 +224,7 @@ class ExecutionStore:
             path.parent.chmod(0o700)
         except OSError:
             pass
-        with self._connect() as database:
+        with closing(self._connect()) as database, database:
             database.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS executions (
@@ -232,7 +253,7 @@ class ExecutionStore:
 
     def begin(self, job: JobRequest) -> ExecutionResult | None:
         now = utc_now()
-        with self._connect() as database:
+        with closing(self._connect()) as database, database:
             database.execute("BEGIN IMMEDIATE")
             row = database.execute(
                 "SELECT * FROM executions WHERE job_id=?", (job.job_id,)
@@ -270,7 +291,7 @@ class ExecutionStore:
     def finish(self, job: JobRequest, result: ExecutionResult) -> None:
         if result.status not in RESULT_STATUSES:
             raise ValueError("invalid result")
-        with self._connect() as database:
+        with closing(self._connect()) as database, database:
             database.execute(
                 """
                 UPDATE executions SET status=?,code=?,group_id=?,updated_at=?
@@ -298,11 +319,13 @@ class MMFExecutor:
         store: ExecutionStore,
         api_factory: APIFactory,
         source_resolver: BoxSourceResolver | None = None,
+        backup_dir: Path | None = None,
     ):
         self.parent_group_id = positive_int(parent_group_id)
         self.store = store
         self.api_factory = api_factory
         self.source_resolver = source_resolver
+        self.backup_dir = backup_dir or store.path.parent / "group-backups"
         self._lock = threading.Lock()
 
     def execute(self, raw: object) -> ExecutionResult:
@@ -346,7 +369,7 @@ class MMFExecutor:
                         "",
                         item.group_id,
                     )
-                else:
+                elif job.action == "add_member":
                     member = api.ensure_member(
                         parent_group_id=job.parent_group_id,
                         group_id=job.group_id or 0,
@@ -360,6 +383,21 @@ class MMFExecutor:
                         "",
                         member.group_id,
                     )
+                else:
+                    deleted = backup_and_delete_child(
+                        api=api,
+                        parent_group_id=job.parent_group_id,
+                        group_name=job.group_name or "",
+                        backup_root=self.backup_dir,
+                        operation_id=job.job_id,
+                    )
+                    result = ExecutionResult(
+                        "completed",
+                        "scoped_backup_created",
+                        deleted.group_id,
+                    )
+            except ScopedDeleteError as exc:
+                result = ExecutionResult(exc.status, exc.code, exc.group_id)
             except (MMFAPIError, BoxSourceError) as exc:
                 result = ExecutionResult(exc.code, exc.code, job.group_id)
             except Exception:
@@ -448,6 +486,7 @@ def main() -> int:
     parser.add_argument("--parent-group-id", type=int, default=40725)
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--state-db", type=Path, required=True)
+    parser.add_argument("--backup-dir", type=Path)
     parser.add_argument("--cdp-url", default="http://127.0.0.1:9223")
     parser.add_argument("--box-root", type=Path)
     parser.add_argument("--incoming-root", type=Path)
@@ -482,6 +521,7 @@ def main() -> int:
         store=store,
         api_factory=api_factory,
         source_resolver=source_resolver,
+        backup_dir=args.backup_dir,
     )
     server = MMFHTTPServer(
         (args.host, args.port), Handler, token=token, executor=executor

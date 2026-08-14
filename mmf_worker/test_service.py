@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from mmf_worker.box_source import SourceIdentity
 from mmf_worker.mmf_api import ItemResult, MemberResult
@@ -11,6 +12,7 @@ from mmf_worker.service import (
     MMFExecutor,
     validate_job,
 )
+from mmf_worker.scoped_delete import ScopedDeleteResult
 
 
 def item_job(**overrides):
@@ -47,6 +49,26 @@ def member_job(**overrides):
         "mmf_username": None,
         "discord_user_id": 999,
         "notify": True,
+        "created_by": ARC_DISCORD_ID,
+    }
+    value.update(overrides)
+    return value
+
+
+def delete_job(**overrides):
+    value = {
+        "job_id": "d" * 32,
+        "action": "delete_group",
+        "campaign_id": 123,
+        "parent_group_id": 40725,
+        "group_id": None,
+        "group_name": "Giveaway Test",
+        "source_ref": None,
+        "object_ref": None,
+        "email": None,
+        "mmf_username": None,
+        "discord_user_id": None,
+        "notify": False,
         "created_by": ARC_DISCORD_ID,
     }
     value.update(overrides)
@@ -114,6 +136,21 @@ class JobValidationTests(unittest.TestCase):
         )
         self.assertEqual(parsed.source_ref, "https://app.box.com/file/123")
 
+    def test_delete_requires_one_human_child_name(self):
+        parsed = validate_job(
+            delete_job(), configured_parent_group_id=40725
+        )
+        self.assertEqual(parsed.group_name, "Giveaway Test")
+        for value in (
+            delete_job(group_name=None),
+            delete_job(group_id=40727),
+            delete_job(object_ref="Model"),
+            delete_job(created_by=1),
+        ):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(Exception, "validation_failed"):
+                    validate_job(value, configured_parent_group_id=40725)
+
 
 class ExecutorTests(unittest.TestCase):
     def setUp(self):
@@ -168,6 +205,35 @@ class ExecutorTests(unittest.TestCase):
         )
         self.assertEqual(result.status, "completed")
         self.assertEqual(resolver.selectors, ["Box Item.zip"])
+
+    def test_delete_calls_scoped_backup_before_reporting_success(self):
+        backup_dir = Path(self.temp.name) / "backups"
+        executor = MMFExecutor(
+            parent_group_id=40725,
+            store=ExecutionStore(Path(self.temp.name) / "delete.sqlite3"),
+            api_factory=lambda: self.api,
+            backup_dir=backup_dir,
+        )
+        outcome = ScopedDeleteResult(
+            group_id=40727,
+            group_name="Giveaway Test",
+            backup_path=backup_dir / "receipt" / "groups.json",
+            backup_sha256="f" * 64,
+        )
+        with patch(
+            "mmf_worker.service.backup_and_delete_child", return_value=outcome
+        ) as delete:
+            result = executor.execute(delete_job())
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.code, "scoped_backup_created")
+        delete.assert_called_once_with(
+            api=self.api,
+            parent_group_id=40725,
+            group_name="Giveaway Test",
+            backup_root=backup_dir,
+            operation_id="d" * 32,
+        )
 
 
 if __name__ == "__main__":

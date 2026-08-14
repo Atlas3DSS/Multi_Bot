@@ -9,11 +9,55 @@ from game_server_control import (
     GameServerResult,
     discord_response,
     parse_control_response,
+    parse_game_server_command,
     parse_stability_status,
 )
 
 
 class GameServerControlTests(unittest.TestCase):
+    def test_operator_requests_accept_exact_and_natural_language(self):
+        cases = {
+            "!reboot": "!reboot",
+            "<@1128960694172258344> !server": "!server",
+            "Please restart the Palworld server": "!reboot",
+            "Can you reboot the server for me?": "!reboot",
+            "Is the game server online?": "!server",
+            "Check the server status": "!server",
+            "Cancel the server restart": "!deny",
+        }
+        for content, expected in cases.items():
+            with self.subTest(content=content):
+                self.assertEqual(
+                    parse_game_server_command(
+                        content,
+                        bot_user_id=1128960694172258344,
+                    ),
+                    expected,
+                )
+
+    def test_operator_requests_reject_discussion_and_ambiguous_text(self):
+        for content in (
+            "Why did !reboot fail?",
+            "Do not reboot the server",
+            "Should we restart the server?",
+            "Restart my computer",
+            "The Palworld server timed out yesterday",
+        ):
+            with self.subTest(content=content):
+                self.assertIsNone(parse_game_server_command(content))
+
+    def test_operator_route_precedes_private_arc_boundaries(self):
+        source = (Path(__file__).parent / "main.py").read_text(encoding="utf-8")
+        start = source.index("    async def on_message(self, message):")
+        end = source.index("    async def on_raw_reaction_add", start)
+        route = source[start:end]
+        operator = route.index("await self.handle_game_server_command(message)")
+        arc_tools = route.index("await self.arc_bob_router.handle_message(")
+        palworld = route.index("await self.palworld_arc_link.handle_message(")
+        self.assertLess(operator, arc_tools)
+        self.assertLess(operator, palworld)
+        self.assertLess(arc_tools, palworld)
+
     def test_restart_responses_are_accepted(self):
         self.assertEqual(
             parse_control_response("RESTARTED_READY\n").status,

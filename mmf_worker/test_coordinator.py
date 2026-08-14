@@ -5,7 +5,13 @@ import tempfile
 import threading
 import unittest
 
-from mmf_user_groups import ARC_DISCORD_ID, MMFCoordinatorClient, MMFJobStore, parse_group
+from mmf_user_groups import (
+    ARC_DISCORD_ID,
+    MMFCoordinatorClient,
+    MMFJobStore,
+    ServiceResult,
+    parse_group,
+)
 from mmf_worker.coordinator import (
     CoordinatorBackend,
     CoordinatorHTTPServer,
@@ -32,6 +38,16 @@ class CoordinatorHTTPTests(unittest.IsolatedAsyncioTestCase):
             token="x" * 43,
             logger=logging.getLogger("test"),
         )
+        self.executed = []
+
+        class FakeExecutor:
+            def execute_sync(inner_self, job):
+                self.executed.append(job)
+                return ServiceResult(
+                    "endpoint_changed", "backup_created_delete_failed", 109486
+                )
+
+        self.server.executor_client = FakeExecutor()
 
     def tearDown(self):
         self.server.shutdown()
@@ -50,6 +66,12 @@ class CoordinatorHTTPTests(unittest.IsolatedAsyncioTestCase):
             created_by=ARC_DISCORD_ID,
         )
         self.assertEqual(item.status, "queued")
+        item_status = await self.client.job_result(
+            job_id=item.job_id,
+            created_by=ARC_DISCORD_ID,
+        )
+        self.assertEqual(item_status.status, "queued")
+        self.assertEqual(item_status.code, "")
 
         contact = await self.client.submit_contact(
             campaign_id=123,
@@ -103,6 +125,40 @@ class CoordinatorHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parent_target.status, "unavailable")
         self.assertEqual(non_arc.status, "unavailable")
         self.assertEqual(self.store.summary(), {})
+
+    async def test_delete_uses_human_name_and_returns_safe_backup_result(self):
+        result = await self.client.delete_group(
+            operation_id=987654,
+            parent_group_id=40725,
+            group_name="Giveaway Test",
+            created_by=ARC_DISCORD_ID,
+        )
+
+        self.assertEqual(result.status, "endpoint_changed")
+        self.assertEqual(result.code, "backup_created_delete_failed")
+        self.assertEqual(len(self.executed), 1)
+        job = self.executed[0]
+        self.assertEqual(job.action, "delete_group")
+        self.assertEqual(job.group_name, "Giveaway Test")
+        self.assertIsNone(job.group_id)
+        self.assertEqual(job.parent_group_id, 40725)
+
+    async def test_delete_rejects_non_arc_before_executor(self):
+        result = await self.client.delete_group(
+            operation_id=987655,
+            parent_group_id=40725,
+            group_name="Giveaway Test",
+            created_by=1,
+        )
+        self.assertEqual(result.status, "unavailable")
+        self.assertEqual(self.executed, [])
+
+    async def test_job_result_rejects_non_arc(self):
+        result = await self.client.job_result(
+            job_id="a" * 32,
+            created_by=1,
+        )
+        self.assertEqual(result.status, "unavailable")
 
 
 if __name__ == "__main__":
